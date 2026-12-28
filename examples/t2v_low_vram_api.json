@@ -41,7 +41,8 @@
       "fps": 12.5,
       "steps": 16,
       "top_k": 8,
-      "seed": 42
+      "seed": 42,
+      "cache_mode": "Off (Exact)"
     }
   },
   "5": {

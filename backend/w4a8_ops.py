@@ -419,6 +419,19 @@ def _can_use_triton(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device)[0] >= 8
 
 
+CACHE_MODES = [
+    "Off (Exact)",
+    "Fast (1.5x)",
+    "Turbo (1.9x)",
+]
+
+_CACHE_PRESETS: dict[str, tuple[int, int, int, float]] = {
+    # mode: (warmup_steps, tail_steps, max_consecutive_skips, h2_rel_l1_threshold)
+    "Fast (1.5x)": (4, 3, 1, 0.065),
+    "Turbo (1.9x)": (3, 2, 2, 0.080),
+}
+
+
 class StreamingMagi2Wrapper:
     """Streams MAGI-2 W4A8 layers using Triton grouped GEMM + activation-side Hadamard (with ck CUDA fallback)."""
 
@@ -439,6 +452,10 @@ class StreamingMagi2Wrapper:
         interrupt_cb: Callable[[], None] | None = None,
         layer_progress_cb: Callable[[int, int], None] | None = None,
         direct_io: bool = True,
+        cache_mode: str = "Off (Exact)",
+        total_steps: int = 16,
+        cache_alpha: float = 0.0,
+        cache_threshold: float | None = None,
     ) -> None:
         self.model = model
         self.direct_io = bool(direct_io)
@@ -453,6 +470,10 @@ class StreamingMagi2Wrapper:
         self.fast_grouped_mm = bool(fast_grouped_mm)
         self.interrupt_cb = interrupt_cb
         self.layer_progress_cb = layer_progress_cb
+        self.cache_mode = cache_mode if cache_mode in _CACHE_PRESETS else "Off (Exact)"
+        self.total_steps = max(1, int(total_steps))
+        self.cache_alpha = float(cache_alpha)
+        self.cache_threshold_override = cache_threshold
 
         # Auto-cap RAM cache so consumer machines always retain >= 8 GiB free RAM
         if self.ram_cache_bytes > 0:
@@ -476,13 +497,16 @@ class StreamingMagi2Wrapper:
         self._layer_non_moe_cache_bytes = 0
         self._copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._slot_events: list[torch.cuda.Event | None] = (
-            [torch.cuda.Event(), torch.cuda.Event()] if device.type == "cuda" else [None, None]
+            [torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()] if device.type == "cuda" else [None, None, None]
         )
-        self._slot_pending: list[bool] = [False, False]
+        self._slot_pending: list[bool] = [False, False, False]
         self._io_pool = ThreadPoolExecutor(max_workers=1) if self.prefetch else None
         self._non_moe_pool = ThreadPoolExecutor(max_workers=1) if self.prefetch else None
         self._next_non_moe_fut = None
         self._next_non_moe_idx: int | None = None
+        self._next_head0_fut = None
+        self._next_head0_idx: int | None = None
+        self._next_head0_range: tuple[int, int] | None = None
         self._pinned_stage: list[dict[str, Tensor]] = []
         self._direct_stage: list[dict[str, AlignedPinnedBuffer]] = []
         self._layer_keys: dict[int, list[str]] = {}
@@ -492,6 +516,20 @@ class StreamingMagi2Wrapper:
         self._triton_warned = False
         self._first_step_t0: float | None = None
         self._first_step_done = False
+
+        # First-Block Residual Caching state (kept on CPU -> 0.00 GiB extra VRAM!)
+        moe_indices = [i for i, lyr in enumerate(self.model.block.layers) if hasattr(lyr.mlp, "moe_mlp")]
+        self._moe_first: int | None = moe_indices[0] if moe_indices else None
+        self._moe_last: int | None = moe_indices[-1] if moe_indices else None
+        self._dense_indices: set[int] = set(range(len(self.model.block.layers))) - set(moe_indices)
+        self._step_idx = 0
+        self._consec_skips = 0
+        self._total_skips = 0
+        self._skip_moe_this_step = False
+        self._cur_h2_cpu: Tensor | None = None
+        self._prev_h2_cpu: Tensor | None = None
+        self._prev_r_cpu: Tensor | None = None
+        self._prev2_r_cpu: Tensor | None = None
 
         for key in self.reader.keys():
             if key.startswith("block.layers."):
@@ -517,13 +555,21 @@ class StreamingMagi2Wrapper:
                 pass
             self._next_non_moe_fut = None
             self._next_non_moe_idx = None
+        if self._next_head0_fut is not None:
+            try:
+                self._next_head0_fut.result()
+            except Exception:
+                pass
+            self._next_head0_fut = None
+            self._next_head0_idx = None
+            self._next_head0_range = None
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=True)
             self._io_pool = None
         if self._non_moe_pool is not None:
             self._non_moe_pool.shutdown(wait=True)
             self._non_moe_pool = None
-        self._slot_pending = [False, False]
+        self._slot_pending = [False, False, False]
         self._pinned_stage.clear()
         for slot_map in self._direct_stage:
             for abuf in slot_map.values():
@@ -537,6 +583,10 @@ class StreamingMagi2Wrapper:
         self._layer_non_moe_cache_bytes = 0
         self._orig_linear_forwards.clear()
         self._orig_mlp_forwards.clear()
+        self._cur_h2_cpu = None
+        self._prev_h2_cpu = None
+        self._prev_r_cpu = None
+        self._prev2_r_cpu = None
         self.reader.close()
 
     def _read_moe_pack(self, gu_prefix: str, dn_prefix: str) -> dict[str, Tensor | None]:
@@ -764,19 +814,22 @@ class StreamingMagi2Wrapper:
                 self._next_non_moe_idx = None
             data = self._read_non_moe_dict(layer_idx)
 
-        # Cache dense layers (1.75 GiB) + MoE non-MoE weights (8.32 GiB) in RAM when RAM cache is enabled
-        if self.ram_cache_bytes > 0:
+        # Prioritize MoE layers (6.82 GiB each, saves ~2.3s/step) over MoE non-MoE weights (OS page cache handles those).
+        # Always cache the 4 tiny dense layers (1.75 GiB total) + cache MoE non-MoE only when RAM budget >= 160 GiB.
+        should_cache_non_moe = (
+            self.ram_cache_bytes > 0
+            and (layer_idx in self._dense_indices or self.ram_cache_bytes >= 160 * (1024**3))
+        )
+        if should_cache_non_moe:
             item_bytes = sum(_tensor_bytes(v) for v in data.values())
-            if self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes:
+            if self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes:
                 avail = _mem_available_bytes()
                 if avail is None or avail - item_bytes >= 8 * (1024**3):
-                    # Also reserve against MoE RAM cache budget so total stays within ram_cache_bytes
-                    if self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes:
-                        self._layer_non_moe_cache[layer_idx] = (
-                            data if self.reader.has_direct_io else {k: v.clone() for k, v in data.items()}
-                        )
-                        self._layer_non_moe_cache_bytes += item_bytes
-                        return self._layer_non_moe_cache[layer_idx]
+                    self._layer_non_moe_cache[layer_idx] = (
+                        data if self.reader.has_direct_io else {k: v.clone() for k, v in data.items()}
+                    )
+                    self._layer_non_moe_cache_bytes += item_bytes
+                    return self._layer_non_moe_cache[layer_idx]
         return data
 
     def _prefetch_next_non_moe(self, next_idx: int) -> None:
@@ -789,6 +842,42 @@ class StreamingMagi2Wrapper:
             return
         self._next_non_moe_idx = next_idx
         self._next_non_moe_fut = self._non_moe_pool.submit(self._read_non_moe_dict, next_idx)
+
+    def _prefetch_next_head0(self, next_idx: int, num_experts: int) -> None:
+        if (
+            self._io_pool is None
+            or not self.reader.has_direct_io
+            or next_idx >= len(self.model.block.layers)
+            or next_idx in self._layer_moe_vram
+            or next_idx in self._layer_moe_ram
+            or self._next_head0_idx == next_idx
+        ):
+            return
+        # On Step 1 while VRAM/RAM caches are still filling, skip head-0 prefetch for layers that will be fully read into cache
+        gu_prefix = f"block.layers.{next_idx}.mlp.moe_mlp.W_gate_up"
+        dn_prefix = f"block.layers.{next_idx}.mlp.moe_mlp.W_down"
+        if f"{gu_prefix}.weight" not in self.reader or f"{dn_prefix}.weight" not in self.reader:
+            return
+        est_bytes = 0
+        for pfx in (gu_prefix, dn_prefix):
+            for sfx in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook"):
+                k = f"{pfx}.{sfx}"
+                if k in self.reader:
+                    b0, b1 = self.reader.tensor_info(k)["data_offsets"]
+                    est_bytes += b1 - b0
+        if (self.vram_cache_bytes > 0 and self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes) or (
+            self.ram_cache_bytes > 0 and self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + est_bytes <= self.ram_cache_bytes
+        ):
+            return
+
+        self._next_head0_idx = next_idx
+        self._next_head0_range = (0, num_experts)
+
+        def _job() -> dict[str, Tensor]:
+            self._wait_slot(2)
+            return self._load_moe_batch_cpu(gu_prefix, dn_prefix, None, 0, num_experts, slot=2)
+
+        self._next_head0_fut = self._io_pool.submit(_job)
 
     def _load_layer(self, layer_idx: int) -> None:
         import comfy_kitchen as ck
@@ -910,18 +999,39 @@ class StreamingMagi2Wrapper:
                     _, e0, e1 = tasks[t_idx]
                     return self._load_moe_batch_cpu(gu_prefix, dn_prefix, pack, e0, e1, slot)
 
-                # Prime pipeline
+                # Prime pipeline (reuse cross-layer head-0 prefetch when available!)
                 pending_fut = None
                 cur_gpu = None
                 if is_vram_pack:
                     self._prefetch_next_non_moe(layer_idx + 1)
                 elif io_pool is not None:
-                    b0 = _fetch_task_cpu(0, 0)
-                    cur_gpu = self._to_gpu_async(b0, slot=0)
+                    if (
+                        self._next_head0_fut is not None
+                        and self._next_head0_idx == layer_idx
+                        and self._next_head0_range == (tasks[0][1], tasks[0][2])
+                        and pack is None
+                    ):
+                        b0 = self._next_head0_fut.result()
+                        self._next_head0_fut = None
+                        self._next_head0_idx = None
+                        self._next_head0_range = None
+                        cur_gpu = self._to_gpu_async(b0, slot=2)
+                    else:
+                        if self._next_head0_fut is not None:
+                            try:
+                                self._next_head0_fut.result()
+                            except Exception:
+                                pass
+                            self._next_head0_fut = None
+                            self._next_head0_idx = None
+                            self._next_head0_range = None
+                        b0 = _fetch_task_cpu(0, 0)
+                        cur_gpu = self._to_gpu_async(b0, slot=0)
                     if len(tasks) > 1:
                         pending_fut = io_pool.submit(_fetch_task_cpu, 1, 1)
                     else:
                         self._prefetch_next_non_moe(layer_idx + 1)
+                        self._prefetch_next_head0(layer_idx + 1, E)
                 else:
                     cur_gpu = self._to_gpu_async(_fetch_task_cpu(0, 0), slot=0)
 
@@ -977,6 +1087,8 @@ class StreamingMagi2Wrapper:
                         else:
                             cur_gpu = None
                             self._prefetch_next_non_moe(layer_idx + 1)
+                            if pack is None:
+                                self._prefetch_next_head0(layer_idx + 1, E)
 
                     if sub_tokens_n == 0:
                         continue
@@ -1171,8 +1283,62 @@ class StreamingMagi2Wrapper:
                 del self._orig_linear_forwards[(li, local_prefix)]
         _clear_module_to_meta(layer)
 
+    def _drain_prefetches(self) -> None:
+        if self._next_non_moe_fut is not None:
+            try:
+                self._next_non_moe_fut.result()
+            except Exception:
+                pass
+            self._next_non_moe_fut = None
+            self._next_non_moe_idx = None
+        if self._next_head0_fut is not None:
+            try:
+                self._next_head0_fut.result()
+            except Exception:
+                pass
+            self._next_head0_fut = None
+            self._next_head0_idx = None
+            self._next_head0_range = None
+
+    def _maybe_skip_moe(self, x_in: Tensor) -> Tensor | None:
+        """First-Block Residual Cache: after leading dense layers, reuse MoE residual R = h_last - h_first if drift is small."""
+        if self.cache_mode not in _CACHE_PRESETS or self._moe_first is None or self._moe_last is None:
+            return None
+        warmup, tail, max_consec, thr_default = _CACHE_PRESETS[self.cache_mode]
+        thr = thr_default if self.cache_threshold_override is None else float(self.cache_threshold_override)
+        step = self._step_idx
+        can_check = (
+            step >= warmup
+            and step < (self.total_steps - tail)
+            and self._consec_skips < max_consec
+            and self._prev_h2_cpu is not None
+            and self._prev_r_cpu is not None
+        )
+        if not can_check:
+            return None
+        cur_h2 = x_in.detach().to(device="cpu", dtype=torch.bfloat16)
+        prev_h2 = self._prev_h2_cpu
+        rel_l1 = float((cur_h2.float() - prev_h2.float()).abs().mean() / prev_h2.float().abs().mean().clamp(min=1e-6))
+        if rel_l1 > thr:
+            return None
+        self._drain_prefetches()
+        self._skip_moe_this_step = True
+        self._consec_skips += 1
+        self._total_skips += 1
+        r_pred = self._prev_r_cpu.float()
+        if self.cache_alpha != 0.0 and self._prev2_r_cpu is not None:
+            r_pred = r_pred + self.cache_alpha * (r_pred - self._prev2_r_cpu.float())
+        print(
+            f"[MAGI2-W4A8]   Step {step + 1:02d}/{self.total_steps:02d}: First-Block Cache HIT "
+            f"(h2_delta={rel_l1:.4f} <= {thr:.3f}, skip {self._moe_first}..{self._moe_last}, skips={self._total_skips})",
+            flush=True,
+        )
+        return (x_in.float() + r_pred.to(device=x_in.device, dtype=torch.float32)).to(x_in.dtype)
+
     def _install_layer_wrappers(self) -> None:
         total_layers = len(self.model.block.layers)
+        cache_on = self.cache_mode in _CACHE_PRESETS and self._moe_first is not None and self._moe_last is not None
+
         for i, layer in enumerate(self.model.block.layers):
             orig_forward = layer.forward
 
@@ -1182,11 +1348,39 @@ class StreamingMagi2Wrapper:
                         self.interrupt_cb()
                     if not self._first_step_done and idx == 0:
                         self._first_step_t0 = time.time()
+
+                    # First-Block Residual Cache: decide at first MoE layer whether to skip the MoE stack
+                    if cache_on and idx == self._moe_first:
+                        self._skip_moe_this_step = False
+                        skipped_out = self._maybe_skip_moe(args[0])
+                        if skipped_out is not None:
+                            if self.layer_progress_cb is not None:
+                                self.layer_progress_cb(idx + 1, total_layers)
+                            return skipped_out
+                        self._cur_h2_cpu = args[0].detach().to(device="cpu", dtype=torch.bfloat16)
+                        self._consec_skips = 0
+                    elif cache_on and self._skip_moe_this_step and self._moe_first < idx <= self._moe_last:
+                        if self.layer_progress_cb is not None:
+                            self.layer_progress_cb(idx + 1, total_layers)
+                        return args[0]
+
                     self._load_layer(idx)
                     try:
                         res = fn(*args, **kwargs)
                     finally:
                         self._unload_layer(idx)
+
+                    if cache_on and idx == self._moe_last and not self._skip_moe_this_step and self._cur_h2_cpu is not None:
+                        r_new = (res.detach().to(device="cpu", dtype=torch.bfloat16).float() - self._cur_h2_cpu.float()).to(torch.bfloat16)
+                        self._prev_h2_cpu = self._cur_h2_cpu
+                        self._cur_h2_cpu = None
+                        self._prev2_r_cpu = self._prev_r_cpu
+                        self._prev_r_cpu = r_new
+
+                    if idx == total_layers - 1:
+                        self._skip_moe_this_step = False
+                        self._step_idx += 1
+
                     if self.layer_progress_cb is not None:
                         self.layer_progress_cb(idx + 1, total_layers)
                     if not self._first_step_done and ((idx + 1) % 10 == 0 or idx + 1 == total_layers):

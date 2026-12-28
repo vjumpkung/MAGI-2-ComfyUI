@@ -70,6 +70,7 @@ def main() -> int:
     ap.add_argument("--no-prefetch", action="store_true")
     ap.add_argument("--no-triton", action="store_true")
     ap.add_argument("--no-direct-io", action="store_true")
+    ap.add_argument("--cache-mode", default="Off (Exact)", choices=["Off (Exact)", "Fast (1.5x)", "Turbo (1.9x)"])
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
 
@@ -113,7 +114,7 @@ def main() -> int:
         )
     samples = pipeline.sample_latents(
         model_bundle, cond, width, height, args.seconds, args.fps, args.steps, args.top_k, args.seed,
-        first_frame=first_frame,
+        first_frame=first_frame, cache_mode=args.cache_mode,
     )
     images, audio, out_fps = pipeline.decode_samples(
         samples,

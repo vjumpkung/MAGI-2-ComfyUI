@@ -162,9 +162,9 @@ def resolve_swap(swap: SwapConfig, device: torch.device) -> tuple[float, int, in
     if preset == "16 GB (Low VRAM)":
         return 0.0, 64, 512, 512
     if preset == "24 GB (Balanced)":
-        return 12.0, 64, 1024, 512
+        return 14.0, 64, 1024, 512
     if preset == "32 GB (Fast)":
-        return 20.0, 128, 1024, 0
+        return 21.0, 128, 1024, 0
 
     free_gb = 0.0
     if device.type == "cuda":
@@ -184,9 +184,9 @@ def resolve_swap(swap: SwapConfig, device: torch.device) -> tuple[float, int, in
     if free_gb < 20.0:
         return 0.0, 64, 512, 512
     if free_gb < 28.0:
-        return 12.0, 64, 1024, 512
+        return 14.0, 64, 1024, 512
     if free_gb < 40.0:
-        return 20.0, 128, 1024, 0
+        return 21.0, 128, 1024, 0
     return float(min(78, int(free_gb - 14))), 128, 1024, 0
 
 
@@ -291,6 +291,7 @@ def sample_latents(
     seed: int,
     first_frame: torch.Tensor | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
+    cache_mode: str = "Off (Exact)",
 ) -> dict:
     """Run joint video + stereo audio denoising with layer-streamed W4A8 MAGI-2."""
     code_dir: Path = model_bundle["code_dir"]
@@ -321,7 +322,7 @@ def sample_latents(
 
     print(
         f"[MAGI2-W4A8] {width}x{height} @ {fps:g} fps, {seconds:g}s ({T} vid / {A} aud latents), "
-        f"steps={steps}, top_k={top_k}, seed={seed} | preset={swap.vram_preset} "
+        f"steps={steps}, top_k={top_k}, seed={seed}, cache={cache_mode} | preset={swap.vram_preset} "
         f"(vram_cache={vram_cache_gb:.0f}G, ram_cache={swap.ram_cache_gb:.0f}G, epb={epb}, chunk={tchunk})",
         flush=True,
     )
@@ -352,6 +353,8 @@ def sample_latents(
         interrupt_cb=check_interrupted,
         layer_progress_cb=_on_layer,
         direct_io=swap.direct_io,
+        cache_mode=cache_mode,
+        total_steps=int(steps),
     )
 
     step_counter = [0]

@@ -81,7 +81,7 @@
       ],
       "title": "MAGI-2 W4A8 · Sampler (Triton MoE)",
       "properties": { "Node name for S&R": "MAGI2W4A8Sampler" },
-      "widgets_values": [640, 352, 5.0, 12.5, 16, 8, 42],
+      "widgets_values": [640, 352, 5.0, 12.5, 16, 8, 42, "Off (Exact)"],
       "color": "#3c2f4d",
       "bgcolor": "#292036"
     },

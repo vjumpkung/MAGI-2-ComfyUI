@@ -13,7 +13,8 @@ Clean, low-VRAM ComfyUI custom nodes for running **Sand AI's 482B [MAGI-2](https
 - **Lazy import:** importing the extension never opens checkpoints or initializes CUDA (`torch loaded on import: False`).
 - **Auto GPU detection & low-VRAM presets:** queries ComfyUI's native `comfy.model_management.get_free_memory()` and tunes VRAM cache, expert batching, FFN token chunking, and tiled decoding automatically.
 - **0.90 GiB VRAM W4A8 `Qwen3.5-27B` text encoder:** streams all 64 decoder layers via `comfy_kitchen.w4a8_int8_linear` and keeps the `int8_tensorwise` embedding table on CPU (down from `49.30 GiB` BF16; `cos = 0.9717`).
-- **Zero-copy 12-thread `O_DIRECT` pinned streaming (`2.2×–2.6×` faster):** bypasses Linux OS page-cache thrashing using a single unified barrier per MoE head (`5.10 GiB/s` real streaming, `torch.equal=True`), CUDA Event ping-pong synchronization, non-MoE RAM caching (`10.07 GiB` total), and next-layer lookahead prefetch — with automatic fallback on Windows/tmpfs.
+- **First-Block Residual Cache (`cache_mode`):** skips all 36 MoE layers on low-drift middle steps (`0 GiB` extra VRAM — state cached in CPU `bfloat16`). **`Fast (1.5x)`** cuts full 16-step 32 GB VRAM renders from **`29.0 min` → `11.5 min` (`2.5×` faster)** with sharp frames and `0.9961` audio envelope correlation. *(Visual verification of `Turbo (1.9x)` is in progress.)*
+- **Zero-copy 12-thread `O_DIRECT` pinned streaming (`2.2×–2.6×` faster):** bypasses Linux OS page-cache thrashing using a single unified barrier per MoE head (`5.10 GiB/s` real streaming, `torch.equal=True`), CUDA Event ping-pong synchronization, dense-layer RAM caching, and cross-layer head-0 lookahead prefetch — with automatic fallback on Windows/tmpfs.
 - **Triton grouped MoE (`18.72×` faster):** bit-exact W4A8 unpack (`max_diff = 0.000000`), pre-routed activation-side Hadamard rotation (`top_k=8×` less work), tile-mapped grouped matmul, fused `swiglu7`, and automatic `comfy_kitchen` CUDA fallback when Triton is unavailable.
 - **Dual single-file + sharded reader:** streams either `magi2_w4a8_int.safetensors` (`256.09 GiB`, bypassing Linux `safe_open()` `ENOMEM`) or `w4a8_sharded/` on Linux & Windows (verified without `resource`, `O_DIRECT`, or `preadv`).
 - **Native ComfyUI integration:** `folder_paths` (`models/magi2`), `unload_all_models()` / `soft_empty_cache()` between stages, `ProgressBar` per layer (`steps × 40`), instant Cancel button, tiled `TurboVAED` with OOM auto-retry (`512 → 256 → 128`), and frame-accurate stereo audio trimming for `CreateVideo` + `SaveVideo`.
@@ -28,7 +29,7 @@ Clean, low-VRAM ComfyUI custom nodes for running **Sand AI's 482B [MAGI-2](https
 | **`MAGI-2 W4A8 · Load Model`** | `MAGI-2/loading` | Auto-discovers single `.safetensors` or `w4a8_sharded/` under `models/magi2` or `models/diffusion_models` (optional external NVMe override) |
 | **`MAGI-2 W4A8 · Text Encode`** | `MAGI-2` | Prompt encoding via W4A8 `Qwen3.5-27B` (`0.90 GiB` VRAM); cached by ComfyUI across seed changes |
 | **`MAGI-2 W4A8 · Encode First Frame`** | `MAGI-2` | Image-to-Video opening frame encoder using `Wan2.2_VAE.pth` |
-| **`MAGI-2 W4A8 · Sampler`** | `MAGI-2` | Joint video + stereo audio sampling with Triton grouped MoE, per-layer progress, and instant Cancel |
+| **`MAGI-2 W4A8 · Sampler`** | `MAGI-2` | Joint video + stereo audio sampling with Triton grouped MoE, opt-in First-Block Residual Cache (`Off (Exact)` / `Fast (1.5x)` / `Turbo (1.9x)`), per-layer progress, and instant Cancel |
 | **`MAGI-2 W4A8 · Decode Video & Audio`** | `MAGI-2` | Tiled OOM-safe `TurboVAED` + `EAR_VAE` outputting `(IMAGE, AUDIO, FLOAT fps)` straight into `CreateVideo` → `SaveVideo` |
 
 ---
@@ -47,8 +48,8 @@ Drag and drop either UI workflow directly onto ComfyUI:
 | --- | ---: | ---: | ---: | ---: | --- | --- |
 | **8–12 GB** | `0` | `16` | `512` | `256` | `RAM - 16` | `640×352` |
 | **16 GB** | `0` | `64` | `512` | `512` | `RAM - 16` | `640×352` / `896×512` |
-| **24 GB** | `12` | `64` | `1024` | `512` | `RAM - 16` | `640×352` / `896×512` |
-| **32 GB** | `20` | `128` | `1024` | `0` | `RAM - 16` | `640×352` / `896×512` / `1280×720` |
+| **24 GB** | `14` | `64` | `1024` | `512` | `RAM - 16` | `640×352` / `896×512` (`2` MoE layers in VRAM, peak `21.50 GiB`) |
+| **32 GB** | `21` | `128` | `1024` | `0` | `RAM - 16` | `640×352` / `896×512` / `1280×720` (`3` MoE layers in VRAM, peak `28.33 GiB`) |
 
 ---
 
@@ -124,19 +125,19 @@ MAGI-2-ComfyUI/
 
 ## Verified Benchmarks (`640×352 @ 12.5 fps`, `5.0s` → `65 frames / 5.20s`, `top_k=8`)
 
-| Stage / Profile | `mmap` Baseline | `O_DIRECT` v1 | Peak VRAM | Host RAM (RSS / Peak) |
-| --- | ---: | ---: | ---: | ---: |
-| **`Qwen3.5-27B` W4A8 Text Encoder** | `4.1–20.4s` | `4.1–20.4s` | **`0.90 GiB`** | `14.64 / 14.68 GiB` |
-| **16 GB Zero-Cache (`vram=0G, ram=0G, epb=64, chunk=512`)** | `200.8s`/step | **`89.8s`/step (`2.24×`)** | **`7.86 GiB`** | **`4.03 / 14.82 GiB`** |
-| **Cached (`11 VRAM / 13 RAM`, `vram=78G, ram=90G`) — Step 1** | `199.1s` | **`89.6s` (`2.22×`)** | `82.89 GiB` | `104.66 GiB` |
-| **Cached (`11 VRAM / 13 RAM`, `vram=78G, ram=90G`) — Step 2+** | `96–105s`/step | **`38.1s`/step (`2.6×`)** | `82.89 GiB` | `104.98 GiB` |
-| **32 GB VRAM Preset (`vram_cache=21G`)** | `~96–105s`/step | — | **`28.32 GiB`** | — |
-| **Tiled Decode (`tile_size=256`) + Stereo Audio** | `~10s` | `~10s` | **`1.44 GiB`** | `5.11 GiB` |
-| **Full 16-Step I2V + Stereo Audio Render (`mmap`)** | `29.0 min` (`1,741.3s`) | — | Fits **16–32 GB GPUs** | `115–118 GiB` |
+| Profile / Run | Time | Peak VRAM | Host RAM (RSS / Peak) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **`Qwen3.5-27B` W4A8 Text Encoder** | `5.0–14.0s` | **`0.90 GiB`** | `14.65 / 14.69 GiB` | Down from `49.30 GiB` BF16 (**54.7× less**), `cos = 0.9717` |
+| **16 GB Zero-Cache (`vram=0G, ram=0G`)** | **`87.8s`/step** | **`7.86 GiB`** | **`5.61 / 14.69 GiB`** | Down from `200.8s` `mmap` (**`2.29×` faster**); tiled decode `1.44 GiB` |
+| **24 GB Balanced (`vram=14G, ram=0G`)** | **`88.3s`/step** | **`21.50 GiB`** | `5.83 / 14.69 GiB` | `2` MoE layers resident in VRAM; decode `2.83 GiB` |
+| **32 GB Fast (`vram=21G, ram=95G`, Exact)** | `87.8s` Step 1 · **`55.1–56.3s`/step** warm | **`28.33 GiB`** | `101.64 / 102.22 GiB` | `3` MoE layers in VRAM + `13` in RAM; decode `3.48 GiB` |
+| **32 GB Fast — Full 16-Step (`cache_mode="Fast (1.5x)"`)** | **`11.5 min` (`688.7s`)** | **`28.33 GiB`** | `100.43 / 105.96 GiB` | **Denoising `11.1 min`** (`2.5×` faster vs `29.0 min` `mmap`); 5 skipped steps at `2.4–2.5s`, `audio_env_corr=0.9961`, visually sharp |
+| **96 GB Cached (`vram=78G, ram=90G`, Exact 16-Step)** | **`13.1 min`** denoise | `82.89 GiB` | `100.21 / 110.75 GiB` | `11` VRAM / `12` RAM; `92.1s` Step 1 · `44.3–46.2s`/step Steps 2–16 |
+| **Tiled Decode (`tile_size=256`) + Stereo Audio** | `~10s` | **`1.44 GiB`** | `6.40 GiB` | Full-frame decode: `3.48–3.96 GiB`; frame-synced `44.1 kHz` stereo |
 
-> **Batch `O_DIRECT` v2 (latest in this commit):** switches to 12 threads with a **single unified barrier per MoE head**, CUDA Event ping-pong sync, `10.07 GiB` non-MoE RAM caching, and next-layer lookahead prefetch — lifting measured streaming throughput from **`4.04 GiB/s` (`1,689 ms/layer`) → `5.10 GiB/s` (`1,337 ms` per 6.82 GiB MoE layer)** with bit-exact parity (`torch.equal=True`). Full end-to-end 16-step timing on `O_DIRECT` v2 is pending re-benchmark.
+> **Batch `O_DIRECT` v2 + cross-layer head-0 prefetch:** 12 threads with 1 unified barrier per MoE head and CUDA Event ping-pong sync lifts measured streaming throughput from **`4.04 GiB/s` (`1,689 ms/layer`) → `5.10 GiB/s` (`1,337 ms` per 6.82 GiB MoE layer)**, bit-exact (`torch.equal=True`). Visual verification of `Turbo (1.9x)` and `Euler-10` is currently in progress.
 >
-> **GPU Triton grouped MoE compute:** **`133.0 ms/layer`** (`8.31 ms/head`) on the full `17,079`-token sequence (**`18.72×`** faster than per-expert calls; bit-exact unpack `max_diff = 0.000000`). Full 16-step baseline render produced `H.264 1.72 Mbps` + `AAC 44.1 kHz` stereo (`mean -25.0 dB / max -8.0 dB`).
+> **GPU Triton grouped MoE compute:** **`133.0 ms/layer`** (`8.31 ms/head`) on the full `17,079`-token sequence (**`18.72×`** faster than per-expert calls; bit-exact unpack `max_diff = 0.000000`).
 
 ## License
 

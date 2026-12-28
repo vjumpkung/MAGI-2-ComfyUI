@@ -259,6 +259,13 @@ class MAGI2W4A8EncodeFrame:
         return (encode_first_frame(vae_path, image, int(width), int(height), code_dir),)
 
 
+_CACHE_MODES = [
+    "Off (Exact)",
+    "Fast (1.5x)",
+    "Turbo (1.9x)",
+]
+
+
 class MAGI2W4A8Sampler:
     CATEGORY = "MAGI-2"
     RETURN_TYPES = ("MAGI2_SAMPLES",)
@@ -278,6 +285,10 @@ class MAGI2W4A8Sampler:
                 "steps": ("INT", {"default": 16, "min": 1, "max": 32}),
                 "top_k": ("INT", {"default": 8, "min": 1, "max": 8}),
                 "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFF}),
+                "cache_mode": (_CACHE_MODES, {
+                    "default": "Off (Exact)",
+                    "tooltip": "First-Block Residual Cache: skips all 36 MoE layers on low-drift middle steps (0 GiB extra VRAM). Fast ~1.5x, Turbo ~1.9x.",
+                }),
             },
             "optional": {
                 "first_frame": ("MAGI2_FIRST_FRAME",),
@@ -301,6 +312,7 @@ class MAGI2W4A8Sampler:
         steps: int,
         top_k: int,
         seed: int,
+        cache_mode: str = "Off (Exact)",
         first_frame=None,
     ):
         from .backend.pipeline import sample_latents
@@ -321,7 +333,7 @@ class MAGI2W4A8Sampler:
             sample_latents(
                 model, cond, int(width), int(height), float(seconds), float(fps),
                 int(steps), int(top_k), int(seed),
-                first_frame=first_frame, progress_cb=_on_progress,
+                first_frame=first_frame, progress_cb=_on_progress, cache_mode=cache_mode,
             ),
         )
 
