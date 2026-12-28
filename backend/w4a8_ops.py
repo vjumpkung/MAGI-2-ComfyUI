@@ -565,6 +565,8 @@ class StreamingMagi2Wrapper:
                 buf[k] = torch.empty(want_shape, dtype=src.dtype, device="cpu", pin_memory=True)
         return buf
 
+    # inference_mode is thread-local: this runs on both the main and I/O threads, which share the staging buffers.
+    @torch.inference_mode()
     def _load_moe_batch_cpu(
         self,
         gu_prefix: str,
