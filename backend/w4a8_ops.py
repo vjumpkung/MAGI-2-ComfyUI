@@ -692,6 +692,7 @@ class StreamingMagi2Wrapper:
         if batch["gu_q"].is_cuda:
             return batch["gu_q"], batch["gu_sr"], batch["gu_sc"], batch["dn_q"], batch["dn_sr"], batch["dn_sc"]
         if self._copy_stream is not None:
+            compute_stream = torch.cuda.current_stream(dev)
             with torch.cuda.stream(self._copy_stream):
                 out = (
                     batch["gu_q"].to(dev, non_blocking=True),
@@ -701,6 +702,10 @@ class StreamingMagi2Wrapper:
                     batch["dn_sr"].to(dev, non_blocking=True),
                     batch["dn_sc"].to(dev, non_blocking=True),
                 )
+            # Allocated on the copy stream but read by compute kernels: without this, dropping the
+            # tensors lets the allocator reuse/unmap their memory while those kernels are still queued.
+            for t in out:
+                t.record_stream(compute_stream)
             ev = self._slot_events[slot]
             if ev is not None:
                 ev.record(self._copy_stream)
