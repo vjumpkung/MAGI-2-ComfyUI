@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 import torch
@@ -71,6 +72,32 @@ class _MetaLinearW4A8:
         return orig_fwd
 
 
+def install_feature_capture(model: torch.nn.Module, layer_idx: int) -> None:
+    """Always supply ``hidden_states[-3]`` from decoder layer ``layer_idx``.
+
+    transformers changed the indexing of ``output_hidden_states`` between versions, so the
+    feature is captured with a forward hook on that layer instead.
+    """
+    orig_forward = model.forward
+    layer = model.language_model.layers[layer_idx]
+
+    def _forward(*args, **kwargs):
+        kwargs.pop("output_hidden_states", None)
+        captured: list[Tensor] = []
+
+        def _hook(mod, hook_args, out):
+            captured.append(out[0] if isinstance(out, tuple) else out)
+
+        handle = layer.register_forward_hook(_hook)
+        try:
+            orig_forward(*args, **kwargs)
+        finally:
+            handle.remove()
+        return SimpleNamespace(hidden_states=(captured[0], None, None))
+
+    model.forward = _forward
+
+
 class W4A8JointTextEncoder:
     """Drop-in replacement for MAGI-2's ``JointTextEncoder`` running in < 4 GiB VRAM."""
 
@@ -83,7 +110,6 @@ class W4A8JointTextEncoder:
         device: torch.device | str,
         stream_layers: bool = True,
     ) -> None:
-        import transformers
         from transformers import AutoConfig, AutoProcessor, Qwen3_5Model
         from transformers.models.qwen3_5.modeling_qwen3_5 import (
             Qwen3_5TextRotaryEmbedding,
@@ -92,14 +118,8 @@ class W4A8JointTextEncoder:
         from inference.model.text_encoder import (  # type: ignore
             FEATURE_DIM,
             FEATURE_LAYER,
-            TRANSFORMERS_VERSION,
             JointTextEncoder,
         )
-
-        if transformers.__version__ != TRANSFORMERS_VERSION:
-            raise RuntimeError(
-                f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
-            )
 
         self.device = torch.device(device)
         self.stream_layers = bool(stream_layers)
@@ -117,6 +137,7 @@ class W4A8JointTextEncoder:
         with torch.device("meta"):
             self.model = Qwen3_5Model(cfg)
         self.model = self.model.eval().requires_grad_(False)
+        install_feature_capture(self.model, self.feature_layer)
         if hasattr(self.model.config, "_attn_implementation"):
             self.model.config._attn_implementation = "sdpa"
         if hasattr(self.model.config.text_config, "_attn_implementation"):
@@ -124,9 +145,13 @@ class W4A8JointTextEncoder:
         if hasattr(self.model.config.vision_config, "_attn_implementation"):
             self.model.config.vision_config._attn_implementation = "sdpa"
 
-        # Recompute non-persistent rotary buffers directly on device (not stored in safetensors)
-        self.model.language_model.rotary_emb = Qwen3_5TextRotaryEmbedding(cfg.text_config, device=self.device)
-        self.model.visual.rotary_pos_emb = Qwen3_5VisionRotaryEmbedding(cfg.vision_config, device=self.device)
+        # Recompute non-persistent rotary buffers on device (not stored in safetensors)
+        self.model.language_model.rotary_emb = Qwen3_5TextRotaryEmbedding(cfg.text_config).to(self.device)
+        vision_rotary = Qwen3_5VisionRotaryEmbedding(cfg.vision_config).to(self.device)
+        if hasattr(self.model.visual, "rotary_emb"):
+            self.model.visual.rotary_emb = vision_rotary
+        else:
+            self.model.visual.rotary_pos_emb = vision_rotary
 
         # Index keys by prefix: "model.language_model.layers.<i>.*", "model.visual.blocks.<i>.*", etc.
         self._all_keys = self.reader.keys()

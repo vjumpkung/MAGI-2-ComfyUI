@@ -21,7 +21,7 @@ import torch
 from PIL import Image
 
 from .paths import find_audio_stats, find_tokenizer_dir
-from .qwen_w4a8 import W4A8JointTextEncoder
+from .qwen_w4a8 import W4A8JointTextEncoder, install_feature_capture
 from .w4a8_ops import StreamingMagi2Wrapper, attention_with_sinks_sdpa
 
 VRAM_PRESETS = [
@@ -198,7 +198,8 @@ def encode_text(
 ) -> dict:
     """Encode prompt with W4A8 Qwen3.5-27B (0.90 GiB VRAM) or BF16 fallback directory."""
     ensure_magi2_imports(code_dir)
-    from inference.model.text_encoder import JointTextEncoder  # type: ignore
+    import transformers
+    import inference.model.text_encoder as te_mod  # type: ignore
 
     device = get_device()
     free_memory(device, unload_models=True)
@@ -207,6 +208,12 @@ def encode_text(
 
     t0 = time.time()
     is_w4a8 = text_encoder_path.is_file() and text_encoder_path.suffix.lower() == ".safetensors"
+    if transformers.__version__ != te_mod.TRANSFORMERS_VERSION:
+        print(
+            f"[MAGI2-W4A8] transformers {transformers.__version__} in use; MAGI-2 was validated with "
+            f"{te_mod.TRANSFORMERS_VERSION}, so results may differ slightly.",
+            flush=True,
+        )
     if is_w4a8:
         tok_dir = find_tokenizer_dir(text_encoder_path, code_dir, tokenizer_override)
         encoder = W4A8JointTextEncoder(
@@ -222,7 +229,14 @@ def encode_text(
             encoder.close()
             del encoder
     else:
-        encoder = JointTextEncoder(str(text_encoder_path), device=device, offload=True)
+        # Upstream raises on any transformers mismatch, so relax its check only while constructing.
+        validated_version = te_mod.TRANSFORMERS_VERSION
+        te_mod.TRANSFORMERS_VERSION = transformers.__version__
+        try:
+            encoder = te_mod.JointTextEncoder(str(text_encoder_path), device=device, offload=True)
+        finally:
+            te_mod.TRANSFORMERS_VERSION = validated_version
+        install_feature_capture(encoder.model, te_mod.FEATURE_LAYER)
         text = encoder.encode(prompt, [])
         stats = mem_str(device)
         del encoder

@@ -6,13 +6,13 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MAGI Model Community License (Non-Commercial)" }
 dependencies = [
-    "comfy-kitchen==0.2.42",
-    "transformers==5.17.0",
-    "diffusers==0.38.0",
+    "comfy-kitchen>=0.2.42",
+    "transformers>=5.17.0",
+    "diffusers>=0.38.0",
     "einops>=0.8.0",
-    "imageio[ffmpeg]==2.37.3",
+    "imageio[ffmpeg]>=2.37.3",
     "soundfile>=0.12.1",
-    "pydantic==2.12.2",
+    "pydantic>=2.12.2",
     "safetensors>=0.4.0",
     "Pillow>=10.0.0",
 ]

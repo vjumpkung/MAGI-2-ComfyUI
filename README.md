@@ -60,6 +60,30 @@ git clone https://github.com/alisson-anjos/MAGI-2-ComfyUI.git
 pip install -r MAGI-2-ComfyUI/requirements.txt
 ```
 
+Dependency versions are minimums, not pins. The benchmarks below used `transformers` 5.17.0; newer versions print a one-line note. To reproduce that baseline: `pip install "transformers==5.17.0" "diffusers==0.38.0"`.
+
+### Download Models
+
+Run these from the ComfyUI root folder (the one containing `models/`). The total is about 297 GB. The commands work in bash, PowerShell and cmd; if a download is interrupted, re-run the same command to continue. The `hf` CLI is installed by `requirements.txt`.
+
+```bash
+hf download Alissonerdx/MAGI-2-ComfyUI magi2_w4a8_int.safetensors --local-dir models/magi2
+hf download Alissonerdx/MAGI-2-ComfyUI qwen3.5_27b_w4a8_int.safetensors audio_latent_stats.safetensors --local-dir models/magi2
+hf download Qwen/Qwen3.5-27B config.json tokenizer.json tokenizer_config.json vocab.json merges.txt chat_template.jinja preprocessor_config.json video_preprocessor_config.json --local-dir models/magi2/text_encoder
+hf download sand-ai/MAGI-2-TurboVAED config.json model.safetensors --local-dir models/magi2/turbo_vae
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir models/magi2/ear_vae
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir models/magi2
+git clone https://github.com/SandAI-org/MAGI-2.git
+```
+
+Prefer the sharded checkpoint? Replace the first line with:
+
+```bash
+hf download Alissonerdx/MAGI-2-ComfyUI --include "w4a8_sharded/*" --local-dir models/magi2
+```
+
+`Wan2.2_VAE.pth` is only needed for image-to-video.
+
 Recommended folder layout (also supports `models/diffusion_models`, `models/text_encoders`, `models/vae`, or custom NVMe overrides):
 
 ```text
@@ -73,7 +97,7 @@ ComfyUI/models/magi2/
 └── Wan2.2_VAE.pth                    # Wan-AI/Wan2.2-TI2V-5B (for I2V)
 ```
 
-Clone [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) next to `ComfyUI/` (or pass `magi2_code_dir` / set `MAGI2_CODE_DIR`).
+The download commands above clone [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) inside the ComfyUI root (`ComfyUI/MAGI-2`). If you keep it elsewhere, pass `magi2_code_dir` or set `MAGI2_CODE_DIR`.
 
 ---
 
