@@ -71,6 +71,11 @@ def main() -> int:
     ap.add_argument("--no-triton", action="store_true")
     ap.add_argument("--no-direct-io", action="store_true")
     ap.add_argument("--cache-mode", default="Off (Exact)", choices=["Off (Exact)", "Fast (1.5x)", "Turbo (1.9x)"])
+    ap.add_argument("--batch-size", type=int, default=1)
+    ap.add_argument("--sampler", default="euler")
+    ap.add_argument("--scheduler", default="magi2_shifted")
+    ap.add_argument("--video-shift", type=float, default=7.0)
+    ap.add_argument("--audio-shift", type=float, default=3.0)
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
 
@@ -114,17 +119,28 @@ def main() -> int:
         )
     samples = pipeline.sample_latents(
         model_bundle, cond, width, height, args.seconds, args.fps, args.steps, args.top_k, args.seed,
-        first_frame=first_frame, cache_mode=args.cache_mode,
+        first_frame=first_frame, cache_mode=args.cache_mode, batch_size=args.batch_size,
+        sampler_name=args.sampler, scheduler=args.scheduler,
+        video_shift=args.video_shift, audio_shift=args.audio_shift,
     )
-    images, audio, out_fps = pipeline.decode_samples(
-        samples,
-        code_dir / "ckpt" / "turbo_vae",
-        code_dir / "ckpt" / "ear_vae",
-        tile_size=args.tile_size,
-    )
-    save_mp4(images, audio, out_fps, Path(args.output))
+    out_p = Path(args.output)
+    n_clips = int(samples.get("batch_size", 1))
+    last_images = None
+    last_audio = None
+    for ci in range(n_clips):
+        images, audio, out_fps = pipeline.decode_samples(
+            samples,
+            code_dir / "ckpt" / "turbo_vae",
+            code_dir / "ckpt" / "ear_vae",
+            tile_size=args.tile_size,
+            clip_index=ci,
+        )
+        dst = out_p if n_clips == 1 else out_p.with_name(f"{out_p.stem}_{ci:02d}{out_p.suffix}")
+        save_mp4(images, audio, out_fps, dst)
+        last_images, last_audio = images, audio
+        print(f"[DONE] Saved {dst} | clip={ci+1}/{n_clips} | frames={tuple(images.shape)} | audio={tuple(audio['waveform'].shape)}", flush=True)
     peak = torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
-    print(f"[DONE] Saved {args.output} | frames={tuple(images.shape)} | audio={tuple(audio['waveform'].shape)} | total={time.time() - t0:.1f}s | last_stage_peak_vram={peak:.2f} GiB", flush=True)
+    print(f"[DONE] Finished {n_clips} clip(s) | total={time.time() - t0:.1f}s | per_clip={(time.time() - t0) / n_clips:.1f}s | last_stage_peak_vram={peak:.2f} GiB", flush=True)
     return 0
 
 

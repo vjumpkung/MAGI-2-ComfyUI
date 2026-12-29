@@ -1,0 +1,108 @@
+{
+  "1": {
+    "class_type": "MAGI2W4A8BlockSwap",
+    "inputs": {
+      "vram_preset": "Auto (Detect GPU)",
+      "experts_per_batch": 64,
+      "token_chunk": 1024,
+      "prefetch": true,
+      "fast_grouped_mm": true,
+      "ram_cache_gb": 16.0,
+      "vram_cache_gb": 0.0,
+      "direct_io": true
+    }
+  },
+  "2": {
+    "class_type": "MAGI2W4A8ModelLoader",
+    "inputs": {
+      "model": "magi2_w4a8_int.safetensors",
+      "swap": [
+        "1",
+        0
+      ],
+      "magi2_code_dir": "",
+      "model_path_override": ""
+    }
+  },
+  "3": {
+    "class_type": "MAGI2W4A8PromptBatch",
+    "inputs": {
+      "text_encoder": "auto",
+      "prompts": "A red fox walks across fresh snow beside a quiet pine forest at sunrise. Low golden sunlight illuminates the fur and falling snow. Soft wind and gentle crunching footsteps. No music or speech.\n---\nA cyberpunk street vendor flips steaming noodles under glowing neon signs in steady evening rain. Sizzling wok, splashing rain, and distant city traffic hum. No music.\n---\nA fierce medieval warrior woman shouts in close-up during a rainy night canyon battle against a colossal obsidian dragon with glowing molten veins: 'Stand your ground! It ends tonight!' Clear spoken English voice, thunderous creature roar, clashing steel, and pouring rain. No music.\n---\nAn astronaut stands on a windy rust-red Mars ridge watching a huge dust storm roll across the horizon at dusk. Realistic radio breathing and howling wind. No music.",
+      "separator": "---",
+      "tokenizer_dir": "",
+      "magi2_code_dir": ""
+    }
+  },
+  "4": {
+    "class_type": "MAGI2W4A8Sampler",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "cond": [
+        "3",
+        0
+      ],
+      "width": 640,
+      "height": 352,
+      "seconds": 5.0,
+      "fps": 12.5,
+      "steps": 16,
+      "top_k": 8,
+      "seed": 42,
+      "cache_mode": "Turbo (1.9x)",
+      "batch_size": 1,
+      "sampler_name": "euler",
+      "scheduler": "magi2_shifted",
+      "video_shift": 7.0,
+      "audio_shift": 3.0,
+      "attention_backend": "Default",
+      "save_resume_checkpoint": false,
+      "preview_step": 0
+    }
+  },
+  "5": {
+    "class_type": "MAGI2W4A8DecodeBatch",
+    "inputs": {
+      "samples": [
+        "4",
+        0
+      ],
+      "video_decoder": "turbo_vae",
+      "audio_decoder": "ear_vae",
+      "tile_size": -1,
+      "audio_stats_override": ""
+    }
+  },
+  "6": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "5",
+        0
+      ],
+      "audio": [
+        "5",
+        1
+      ],
+      "fps": [
+        "5",
+        2
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "6",
+        0
+      ],
+      "filename_prefix": "video/MAGI-2/multi_prompt_batch",
+      "format": "mp4",
+      "codec": "auto"
+    }
+  }
+}

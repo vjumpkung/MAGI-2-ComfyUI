@@ -11,7 +11,7 @@ from typing import Callable
 import torch
 from torch import Tensor
 
-from .pread_safetensors import AlignedPinnedBuffer, PreadSafetensors
+from .pread_safetensors import AlignedPinnedBuffer, PreadSafetensors, alloc_exact_pinned
 
 try:
     import triton
@@ -23,6 +23,91 @@ except (ImportError, OSError, RuntimeError):
 _H4 = ((1.0, 1.0, 1.0, -1.0), (1.0, 1.0, -1.0, 1.0), (1.0, -1.0, 1.0, 1.0), (-1.0, 1.0, 1.0, 1.0))
 _HADAMARD_CACHE: dict[tuple[int, str], Tensor] = {}
 _TRITON_FAILED_DEVICES: set[str] = set()
+_SWIGLU_FALLBACK_WARNED = False
+
+
+def chunked_hyper_post(
+    s: Tensor, out: Tensor, h_post: Tensor, h_res: Tensor, chunk: int = 4096
+) -> Tensor:
+    """Bit-exact FP32 HyperConnection.post chunked along T to cut transient activation VRAM."""
+    t_len = s.shape[0]
+    if t_len <= chunk:
+        spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
+        return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+    res = torch.empty_like(s)
+    for c0 in range(0, t_len, chunk):
+        c1 = min(c0 + chunk, t_len)
+        spread = torch.einsum("tn,tc->tnc", h_post[c0:c1].float(), out[c0:c1].float())
+        res[c0:c1] = (torch.einsum("tij,tjc->tic", h_res[c0:c1].float(), s[c0:c1].float()) + spread).to(s.dtype)
+    return res
+
+
+def chunked_hyper_pre(self, s: Tensor, ctx, chunk: int = 4096) -> tuple[Tensor, Tensor, Tensor]:
+    """Bit-exact FP32 HyperConnection.pre chunked along T to avoid full [T, n*c] FP32 spikes."""
+    from inference.model.magi2 import rms_norm  # type: ignore
+
+    t_len, n, c = s.shape[0], self.n, s.shape[-1]
+    sizes = list(ctx.sizes)
+    num_mod = len(sizes)
+    h_post = s.new_empty(t_len, n)
+    h_res = s.new_empty(t_len, n, n)
+    mixed = s.new_empty(t_len, c)
+    offset = 0
+    for j, sz in enumerate(sizes):
+        if sz <= 0:
+            continue
+        for c0 in range(0, sz, chunk):
+            c1 = min(c0 + chunk, sz)
+            cnt = c1 - c0
+            st, en = offset + c0, offset + c1
+            sc = s[st:en]
+            sub_sizes = [cnt if k == j else 0 for k in range(num_mod)]
+            x = rms_norm(sc.flatten(1), None, [], 1e-6, torch.float32)
+            h = self.proj(x, sub_sizes) + self.bias
+            pre, post, res_l = h.split([n, n, n * n], dim=-1)
+            m = torch.softmax(res_l.view(cnt, n, n), dim=-1) + self.EPS
+            for _ in range(self.SINKHORN_ITERS):
+                m = m / (m.sum(dim=-2, keepdim=True) + self.EPS)
+                m = m / (m.sum(dim=-1, keepdim=True) + self.EPS)
+            h_post[st:en] = (2 * torch.sigmoid(post)).to(s.dtype)
+            h_res[st:en] = m.to(s.dtype)
+            mixed[st:en] = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), sc.float()).to(s.dtype)
+        offset += sz
+    return h_post, h_res, mixed
+
+
+def chunked_pre_adapter_forward(self, x: Tensor, text: Tensor, modality: Tensor, chunk: int = 4096) -> Tensor:
+    """Bit-exact FP32 PreAdapter.forward chunked along sequence rows to eliminate 720p spikes."""
+    from inference.model.magi2 import AUDIO, TEXT, VIDEO  # type: ignore
+
+    out = torch.zeros(x.shape[0], self.width, dtype=torch.bfloat16, device=x.device)
+    text_rows = (modality == TEXT).nonzero().flatten()
+    for c0 in range(0, text_rows.numel(), chunk):
+        c1 = min(c0 + chunk, text_rows.numel())
+        out[text_rows[c0:c1]] = self.text_embedder(text[c0:c1].float()).to(out.dtype)
+    for m, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
+        rows = (modality == m).nonzero().flatten()
+        for c0 in range(0, rows.numel(), chunk):
+            c1 = min(c0 + chunk, rows.numel())
+            r = rows[c0:c1]
+            out[r] = linear(x[r, : linear.in_features].float()).to(out.dtype)
+    return out
+
+
+def chunked_post_adapter_forward(self, x: Tensor, modality: Tensor, chunk: int = 4096) -> Tensor:
+    """Bit-exact FP32 PostAdapter.forward chunked along sequence rows to eliminate 720p spikes."""
+    from inference.model.magi2 import AUDIO, VIDEO, rms_norm  # type: ignore
+
+    out = torch.zeros(x.shape[0], self.out_dim, dtype=torch.float32, device=x.device)
+    for m, linear in ((VIDEO, self.final_linear_video), (AUDIO, self.final_linear_audio)):
+        rows = (modality == m).nonzero().flatten()
+        w_f = linear.weight.float()
+        for c0 in range(0, rows.numel(), chunk):
+            c1 = min(c0 + chunk, rows.numel())
+            r = rows[c0:c1]
+            y = torch.nn.functional.linear(rms_norm(x[r], None, [], 1e-6, torch.float32), w_f)
+            out[r, : linear.out_features] = y
+    return out
 
 
 if triton is not None:
@@ -58,6 +143,241 @@ if triton is not None:
         out_base = Out_ptr + row_idx * (K_HALF * 2)
         tl.store(out_base + byte_idx * 2, v_lo.to(tl.bfloat16), mask=mask)
         tl.store(out_base + byte_idx * 2 + 1, v_hi.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _unpack_prog_w2_rotated_kernel(
+        B2_ptr, SR_ptr, SC_ptr, CB2_ptr, Out_ptr,
+        N: tl.constexpr, K_QUARTER: tl.constexpr, N_GROUPS: tl.constexpr,
+        GROUP_QUARTER: tl.constexpr, BLOCK_B: tl.constexpr,
+    ):
+        """Unpack 2-bit coarse bitplane (4 codes/byte, 2x smaller SSD read) directly to BF16 rotated."""
+        pid_e = tl.program_id(0)
+        pid_row = tl.program_id(1)
+        pid_blk = tl.program_id(2)
+
+        row_idx = (pid_e.to(tl.int64) * N) + pid_row
+        sc = tl.load(SC_ptr + row_idx).to(tl.float32)
+
+        byte_idx = pid_blk * BLOCK_B + tl.arange(0, BLOCK_B)
+        mask = byte_idx < K_QUARTER
+        b = tl.load(B2_ptr + row_idx * K_QUARTER + byte_idx, mask=mask, other=0).to(tl.uint8)
+        g_idx = byte_idx // GROUP_QUARTER
+        sr = tl.load(SR_ptr + row_idx * N_GROUPS + g_idx, mask=mask, other=0.0).to(tl.float32)
+
+        out_base = Out_ptr + row_idx * (K_QUARTER * 4)
+        c0 = (b & 3).to(tl.int32)
+        c1 = ((b >> 2) & 3).to(tl.int32)
+        c2 = ((b >> 4) & 3).to(tl.int32)
+        c3 = ((b >> 6) & 3).to(tl.int32)
+
+        v0 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB2_ptr + c0, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+        v1 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB2_ptr + c1, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+        v2 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB2_ptr + c2, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+        v3 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB2_ptr + c3, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+
+        tl.store(out_base + byte_idx * 4, v0.to(tl.bfloat16), mask=mask)
+        tl.store(out_base + byte_idx * 4 + 1, v1.to(tl.bfloat16), mask=mask)
+        tl.store(out_base + byte_idx * 4 + 2, v2.to(tl.bfloat16), mask=mask)
+        tl.store(out_base + byte_idx * 4 + 3, v3.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _unpack_qtip_rotated_kernel(
+        PK_ptr,
+        SR_ptr,
+        SC_ptr,
+        LUT_ptr,
+        OUT_ptr,
+        N_TOTAL,
+        K: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+    ):
+        """Unpack QTIP bitshift trellis TCQ 2-bit codes (L=10, S=64, V=2, R=2) directly to BF16 rotated."""
+        row = tl.program_id(0)
+        b_blk = tl.program_id(1)
+        nb = K // 4
+        if row >= N_TOTAL:
+            return
+        j = b_blk * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+        mask = j < nb
+        row_pk = PK_ptr + row.to(tl.int64) * nb
+
+        cur_b = tl.load(row_pk + j, mask=mask, other=0).to(tl.int32)
+        prev_b = tl.load(row_pk + j - 1, mask=mask & (j >= 1), other=0).to(tl.int32)
+
+        b_even = cur_b & 0xF
+        b_odd = (cur_b >> 4) & 0xF
+        prev_even = prev_b & 0xF
+        prev_odd = (prev_b >> 4) & 0xF
+
+        e_even = ((prev_even & 0x3) << 8) | (prev_odd << 4) | b_even
+        e_odd = ((prev_odd & 0x3) << 8) | (b_even << 4) | b_odd
+
+        v0 = tl.load(LUT_ptr + e_even * 2, mask=mask, other=0.0)
+        v1 = tl.load(LUT_ptr + e_even * 2 + 1, mask=mask, other=0.0)
+        v2 = tl.load(LUT_ptr + e_odd * 2, mask=mask, other=0.0)
+        v3 = tl.load(LUT_ptr + e_odd * 2 + 1, mask=mask, other=0.0)
+
+        ng = K // GROUP_SIZE
+        gid = (j * 4) // GROUP_SIZE
+        sr = tl.load(SR_ptr + row.to(tl.int64) * ng + gid, mask=mask, other=0.0).to(tl.float32)
+        sc = tl.load(SC_ptr + row.to(tl.int64)).to(tl.float32)
+        scale = sr * sc
+
+        out_base = OUT_ptr + row.to(tl.int64) * K + j * 4
+        tl.store(out_base + 0, (v0 * scale).to(tl.bfloat16), mask=mask)
+        tl.store(out_base + 1, (v1 * scale).to(tl.bfloat16), mask=mask)
+        tl.store(out_base + 2, (v2 * scale).to(tl.bfloat16), mask=mask)
+        tl.store(out_base + 3, (v3 * scale).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _unpack_1bit_rotated_kernel(
+        PK_ptr,
+        SR_ptr,
+        SC_ptr,
+        OUT_ptr,
+        N_TOTAL,
+        K: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+    ):
+        """Unpack 1.125 bpw signed binary weights (LSB-first bits, c_opt folded into SC) to BF16 rotated."""
+        row = tl.program_id(0)
+        b_blk = tl.program_id(1)
+        nb = K // 8
+        if row >= N_TOTAL:
+            return
+        j = b_blk * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+        mask = j < nb
+        byte = tl.load(PK_ptr + row.to(tl.int64) * nb + j, mask=mask, other=0).to(tl.int32)
+        ng = K // GROUP_SIZE
+        gid = (j * 8) // GROUP_SIZE
+        sr = tl.load(SR_ptr + row.to(tl.int64) * ng + gid, mask=mask, other=0.0).to(tl.float32)
+        sc = tl.load(SC_ptr + row.to(tl.int64)).to(tl.float32)
+        scale = sr * sc
+        out_base = OUT_ptr + row.to(tl.int64) * K + j * 8
+        for lane in tl.static_range(8):
+            pos = ((byte >> lane) & 1) != 0
+            val = tl.where(pos, scale, -scale)
+            tl.store(out_base + lane, val.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _unpack_prog_w24_full_kernel(
+        B2_ptr, R2_ptr, SR_ptr, SC_ptr, CB16_ptr, Out_ptr,
+        N: tl.constexpr, K_QUARTER: tl.constexpr, N_GROUPS: tl.constexpr,
+        GROUP_QUARTER: tl.constexpr, BLOCK_B: tl.constexpr,
+    ):
+        """Recombine 2-bit base + 2-bit residual planes into bit-exact 4-bit BF16 rotated weights."""
+        pid_e = tl.program_id(0)
+        pid_row = tl.program_id(1)
+        pid_blk = tl.program_id(2)
+
+        row_idx = (pid_e.to(tl.int64) * N) + pid_row
+        sc = tl.load(SC_ptr + row_idx).to(tl.float32)
+
+        byte_idx = pid_blk * BLOCK_B + tl.arange(0, BLOCK_B)
+        mask = byte_idx < K_QUARTER
+        b2 = tl.load(B2_ptr + row_idx * K_QUARTER + byte_idx, mask=mask, other=0).to(tl.uint8)
+        r2 = tl.load(R2_ptr + row_idx * K_QUARTER + byte_idx, mask=mask, other=0).to(tl.uint8)
+        g_idx = byte_idx // GROUP_QUARTER
+        sr = tl.load(SR_ptr + row_idx * N_GROUPS + g_idx, mask=mask, other=0.0).to(tl.float32)
+
+        c0 = (((b2 & 3) << 2) | (r2 & 3)).to(tl.int32)
+        c1 = ((((b2 >> 2) & 3) << 2) | ((r2 >> 2) & 3)).to(tl.int32)
+        c2 = ((((b2 >> 4) & 3) << 2) | ((r2 >> 4) & 3)).to(tl.int32)
+        c3 = ((((b2 >> 6) & 3) << 2) | ((r2 >> 6) & 3)).to(tl.int32)
+
+        v0 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB16_ptr + c0, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+        v1 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB16_ptr + c1, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+        v2 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB16_ptr + c2, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+        v3 = tl.clamp(tl.extra.cuda.libdevice.rint(tl.load(CB16_ptr + c3, mask=mask, other=0.0).to(tl.float32) * sr), -127.0, 127.0) * sc
+
+        out_base = Out_ptr + row_idx * (K_QUARTER * 4)
+        tl.store(out_base + byte_idx * 4, v0.to(tl.bfloat16), mask=mask)
+        tl.store(out_base + byte_idx * 4 + 1, v1.to(tl.bfloat16), mask=mask)
+        tl.store(out_base + byte_idx * 4 + 2, v2.to(tl.bfloat16), mask=mask)
+        tl.store(out_base + byte_idx * 4 + 3, v3.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _unpack_qtip_rotated_kernel(
+        PK_ptr,
+        SR_ptr,
+        SC_ptr,
+        LUT_ptr,
+        OUT_ptr,
+        N_TOTAL,
+        K: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+    ):
+        """Unpack QTIP bitshift trellis TCQ 2-bit codes (L=10, S=64, V=2, R=2) directly to BF16 rotated."""
+        row = tl.program_id(0)
+        b_blk = tl.program_id(1)
+        nb = K // 4
+        if row >= N_TOTAL:
+            return
+        j = b_blk * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+        mask = j < nb
+        row_pk = PK_ptr + row.to(tl.int64) * nb
+
+        cur_b = tl.load(row_pk + j, mask=mask, other=0).to(tl.int32)
+        prev_b = tl.load(row_pk + j - 1, mask=mask & (j >= 1), other=0).to(tl.int32)
+
+        b_even = cur_b & 0xF
+        b_odd = (cur_b >> 4) & 0xF
+        prev_even = prev_b & 0xF
+        prev_odd = (prev_b >> 4) & 0xF
+
+        e_even = ((prev_even & 0x3) << 8) | (prev_odd << 4) | b_even
+        e_odd = ((prev_odd & 0x3) << 8) | (b_even << 4) | b_odd
+
+        v0 = tl.load(LUT_ptr + e_even * 2, mask=mask, other=0.0)
+        v1 = tl.load(LUT_ptr + e_even * 2 + 1, mask=mask, other=0.0)
+        v2 = tl.load(LUT_ptr + e_odd * 2, mask=mask, other=0.0)
+        v3 = tl.load(LUT_ptr + e_odd * 2 + 1, mask=mask, other=0.0)
+
+        ng = K // GROUP_SIZE
+        gid = (j * 4) // GROUP_SIZE
+        sr = tl.load(SR_ptr + row.to(tl.int64) * ng + gid, mask=mask, other=0.0).to(tl.float32)
+        sc = tl.load(SC_ptr + row.to(tl.int64)).to(tl.float32)
+        scale = sr * sc
+
+        out_base = OUT_ptr + row.to(tl.int64) * K + j * 4
+        tl.store(out_base + 0, (v0 * scale).to(tl.bfloat16), mask=mask)
+        tl.store(out_base + 1, (v1 * scale).to(tl.bfloat16), mask=mask)
+        tl.store(out_base + 2, (v2 * scale).to(tl.bfloat16), mask=mask)
+        tl.store(out_base + 3, (v3 * scale).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _unpack_1bit_rotated_kernel(
+        PK_ptr,
+        SR_ptr,
+        SC_ptr,
+        OUT_ptr,
+        N_TOTAL,
+        K: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+    ):
+        """Unpack 1.125 bpw signed binary weights (LSB-first bits, c_opt folded into SC) to BF16 rotated."""
+        row = tl.program_id(0)
+        b_blk = tl.program_id(1)
+        nb = K // 8
+        if row >= N_TOTAL:
+            return
+        j = b_blk * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+        mask = j < nb
+        byte = tl.load(PK_ptr + row.to(tl.int64) * nb + j, mask=mask, other=0).to(tl.int32)
+        ng = K // GROUP_SIZE
+        gid = (j * 8) // GROUP_SIZE
+        sr = tl.load(SR_ptr + row.to(tl.int64) * ng + gid, mask=mask, other=0.0).to(tl.float32)
+        sc = tl.load(SC_ptr + row.to(tl.int64)).to(tl.float32)
+        scale = sr * sc
+        out_base = OUT_ptr + row.to(tl.int64) * K + j * 8
+        for lane in tl.static_range(8):
+            pos = ((byte >> lane) & 1) != 0
+            val = tl.where(pos, scale, -scale)
+            tl.store(out_base + lane, val.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _grouped_gemm_kernel(
@@ -117,6 +437,7 @@ def _unpack_w4a8_rotated_triton(
 
 
 def _swiglu7_fast(pair: Tensor) -> Tensor:
+    global _SWIGLU_FALLBACK_WARNED
     if (
         triton is not None
         and pair.is_cuda
@@ -128,11 +449,257 @@ def _swiglu7_fast(pair: Tensor) -> Tensor:
         d = pair.shape[-1] // 2
         out = pair.new_empty((*pair.shape[:-1], d))
         count = out.numel()
-        _swiglu7_kernel[(triton.cdiv(count, 1024),)](pair, out, count, D=d, BLOCK=1024, num_warps=4)
-        return out
+        try:
+            _swiglu7_kernel[(triton.cdiv(count, 1024),)](pair, out, count, D=d, BLOCK=1024, num_warps=4)
+            return out
+        except Exception as exc:
+            _TRITON_FAILED_DEVICES.add(str(pair.device))
+            if not _SWIGLU_FALLBACK_WARNED:
+                _SWIGLU_FALLBACK_WARNED = True
+                print(
+                    f"[MAGI2-W4A8] Triton SwiGLU7 kernel failed ({exc}); falling back to pure PyTorch.",
+                    flush=True,
+                )
     from inference.model.magi2 import swiglu7  # type: ignore
 
     return swiglu7(pair).to(pair.dtype)
+
+
+def pack_w4_to_prog_w24(q_w4: Tensor) -> tuple[Tensor, Tensor]:
+    """Losslessly split packed W4A8 bytes ``[..., N, K//2]`` into ``(b2, r2)`` each ``[..., N, K//4]`` uint8."""
+    u8 = q_w4.view(torch.uint8)
+    b0 = u8[..., 0::2]
+    b1 = u8[..., 1::2]
+    c0, c1 = b0 & 15, b0 >> 4
+    c2, c3 = b1 & 15, b1 >> 4
+    b2 = ((c0 >> 2) | ((c1 >> 2) << 2) | ((c2 >> 2) << 4) | ((c3 >> 2) << 6)).to(torch.uint8).contiguous()
+    r2 = ((c0 & 3) | ((c1 & 3) << 2) | ((c2 & 3) << 4) | ((c3 & 3) << 6)).to(torch.uint8).contiguous()
+    return b2, r2
+
+
+def compute_coarse_codebook_b2(cb16: Tensor) -> Tensor:
+    """Compute 4-entry optimal coarse codebook from a 16-entry codebook (exact 4-level bucket means)."""
+    cb_f = cb16.detach().float().reshape(4, 4)
+    return cb_f.mean(dim=-1).to(dtype=torch.float32, device=cb16.device).contiguous()
+
+
+def _unpack_prog_w2_rotated_triton(
+    b2: Tensor, sr: Tensor, sc: Tensor, cb2: Tensor, group_size: int = 16, out: Tensor | None = None
+) -> Tensor:
+    """Unpack ``[B, N, K//4]`` uint8 coarse 2-bit plane into ``[B, N, K]`` bf16 in the rotated basis."""
+    b_dim, n_dim, k_q = b2.shape
+    n_groups = sr.shape[-1]
+    k_dim = k_q * 4
+    if out is None or out.shape != (b_dim, n_dim, k_dim):
+        out = torch.empty(b_dim, n_dim, k_dim, dtype=torch.bfloat16, device=b2.device)
+    group_q = group_size // 4
+    block_b = 128 if k_q >= 128 else 64
+    grid = (b_dim, n_dim, triton.cdiv(k_q, block_b))
+    _unpack_prog_w2_rotated_kernel[grid](
+        b2.view(torch.uint8).contiguous(), sr.contiguous(), sc.contiguous(), cb2.contiguous(), out,
+        N=n_dim, K_QUARTER=k_q, N_GROUPS=n_groups, GROUP_QUARTER=group_q, BLOCK_B=block_b,
+        num_warps=4,
+    )
+    return out
+
+
+def _unpack_prog_w24_full_triton(
+    b2: Tensor, r2: Tensor, sr: Tensor, sc: Tensor, cb16: Tensor, group_size: int = 16, out: Tensor | None = None
+) -> Tensor:
+    """Recombine ``(b2, r2)`` ``[B, N, K//4]`` uint8 planes into bit-exact ``[B, N, K]`` bf16 rotated."""
+    b_dim, n_dim, k_q = b2.shape
+    n_groups = sr.shape[-1]
+    k_dim = k_q * 4
+    if out is None or out.shape != (b_dim, n_dim, k_dim):
+        out = torch.empty(b_dim, n_dim, k_dim, dtype=torch.bfloat16, device=b2.device)
+    group_q = group_size // 4
+    block_b = 128 if k_q >= 128 else 64
+    grid = (b_dim, n_dim, triton.cdiv(k_q, block_b))
+    _unpack_prog_w24_full_kernel[grid](
+        b2.view(torch.uint8).contiguous(), r2.view(torch.uint8).contiguous(),
+        sr.contiguous(), sc.contiguous(), cb16.contiguous(), out,
+        N=n_dim, K_QUARTER=k_q, N_GROUPS=n_groups, GROUP_QUARTER=group_q, BLOCK_B=block_b,
+        num_warps=4,
+    )
+    return out
+
+
+def _unpack_quip_e8p_rotated_triton(
+    idx: Tensor, signs: Tensor, sr: Tensor, sc: Tensor, cb_e8p: Tensor, group_size: int = 64, out: Tensor | None = None
+) -> Tensor:
+    """Unpack QuIP# E8P 2-bit ``(idx, signs)`` ``[B, N, K//8]`` uint8 into ``[B, N, K]`` bf16 rotated."""
+    b_dim, n_dim, k_oct = idx.shape
+    n_groups = sr.shape[-1]
+    k_dim = k_oct * 8
+    if out is None or out.shape != (b_dim, n_dim, k_dim):
+        out = torch.empty(b_dim, n_dim, k_dim, dtype=torch.bfloat16, device=idx.device)
+    group_oct = max(1, group_size // 8)
+    block_o = 64 if k_oct >= 64 else 32
+    grid = (b_dim, n_dim, triton.cdiv(k_oct, block_o))
+    _unpack_quip_e8p_rotated_kernel[grid](
+        idx.view(torch.uint8).contiguous(), signs.view(torch.uint8).contiguous(),
+        sr.contiguous(), sc.contiguous(), cb_e8p.contiguous(), out,
+        N=n_dim, K_OCT=k_oct, N_GROUPS=n_groups, GROUP_OCT=group_oct, BLOCK_O=block_o,
+        num_warps=4,
+    )
+    return out
+
+
+def _decode_qtip_pytorch(
+    packed: Tensor, sr: Tensor, sc: Tensor, lut: Tensor, group_size: int = 64
+) -> Tensor:
+    """Pure-PyTorch stateless decoder for QTIP L=10 S=64 V=2 R=2 packed bytes (CPU/fallback)."""
+    orig_prefix = packed.shape[:-1]
+    nb = packed.shape[-1]
+    pk = packed.reshape(-1, nb).to(torch.int32)
+    b = torch.empty(pk.shape[0], nb * 2, dtype=torch.int32, device=packed.device)
+    b[:, 0::2] = pk & 0xF
+    b[:, 1::2] = (pk >> 4) & 0xF
+    b_m1 = torch.nn.functional.pad(b[:, :-1], (1, 0), value=0)
+    b_m2 = torch.nn.functional.pad(b[:, :-2], (2, 0), value=0)
+    edges = ((b_m2 & 0x3) << 8) | (b_m1 << 4) | b
+    vals = lut.float()[edges.long()].reshape(pk.shape[0], nb * 4)
+    sr_f = sr.reshape(pk.shape[0], (nb * 4) // group_size).float().repeat_interleave(group_size, dim=-1)
+    sc_f = sc.reshape(pk.shape[0], 1).float()
+    return (vals * (sr_f * sc_f)).reshape(*orig_prefix, nb * 4).to(torch.bfloat16)
+
+
+def _unpack_qtip_rotated_triton(
+    packed: Tensor, sr: Tensor, sc: Tensor, lut: Tensor, group_size: int = 64, out: Tensor | None = None
+) -> Tensor:
+    """Unpack QTIP TCQ 2-bit bytes ``[B, N, K//4]`` uint8 into ``[B, N, K]`` bf16 rotated."""
+    if triton is None or not packed.is_cuda or str(packed.device) in _TRITON_FAILED_DEVICES:
+        return _decode_qtip_pytorch(packed, sr, sc, lut, group_size=group_size)
+    nb = packed.shape[-1]
+    k_dim = nb * 4
+    n_total = packed.numel() // nb
+    out_shape = (*packed.shape[:-1], k_dim)
+    if out is None or out.shape != out_shape:
+        out = torch.empty(out_shape, dtype=torch.bfloat16, device=packed.device)
+    block_bytes = 64
+    grid = (n_total, triton.cdiv(nb, block_bytes))
+    _unpack_qtip_rotated_kernel[grid](
+        packed.view(torch.uint8).contiguous(),
+        sr.contiguous(),
+        sc.contiguous(),
+        lut.contiguous(),
+        out,
+        n_total,
+        K=k_dim,
+        GROUP_SIZE=group_size,
+        BLOCK_BYTES=block_bytes,
+        num_warps=4,
+    )
+    return out
+
+
+def _decode_1bit_pytorch(packed: Tensor, sr: Tensor, sc: Tensor, group_size: int = 64) -> Tensor:
+    """Pure-PyTorch decoder for 1.125 bpw signed binary weights (CPU/Windows fallback)."""
+    orig_prefix = packed.shape[:-1]
+    nb = packed.shape[-1]
+    k_dim = nb * 8
+    pk = packed.reshape(-1, nb).to(torch.uint8)
+    shifts = torch.arange(8, device=packed.device, dtype=torch.uint8)
+    bits = ((pk.unsqueeze(-1) >> shifts) & 1).bool().reshape(pk.shape[0], k_dim)
+    sr_f = sr.reshape(pk.shape[0], k_dim // group_size).float().repeat_interleave(group_size, dim=-1)
+    sc_f = sc.reshape(pk.shape[0], 1).float()
+    scale = sr_f * sc_f
+    return torch.where(bits, scale, -scale).reshape(*orig_prefix, k_dim).to(torch.bfloat16)
+
+
+def _unpack_1bit_rotated_triton(
+    packed: Tensor, sr: Tensor, sc: Tensor, group_size: int = 64, out: Tensor | None = None
+) -> Tensor:
+    """Unpack 1.125 bpw bytes ``[B, N, K//8]`` uint8 into ``[B, N, K]`` bf16 rotated."""
+    if triton is None or not packed.is_cuda or str(packed.device) in _TRITON_FAILED_DEVICES:
+        return _decode_1bit_pytorch(packed, sr, sc, group_size=group_size)
+    nb = packed.shape[-1]
+    k_dim = nb * 8
+    n_total = packed.numel() // nb
+    out_shape = (*packed.shape[:-1], k_dim)
+    if out is None or out.shape != out_shape:
+        out = torch.empty(out_shape, dtype=torch.bfloat16, device=packed.device)
+    block_bytes = 64
+    grid = (n_total, triton.cdiv(nb, block_bytes))
+    _unpack_1bit_rotated_kernel[grid](
+        packed.view(torch.uint8).contiguous(),
+        sr.contiguous(),
+        sc.contiguous(),
+        out,
+        n_total,
+        K=k_dim,
+        GROUP_SIZE=group_size,
+        BLOCK_BYTES=block_bytes,
+        num_warps=4,
+    )
+    return out
+
+
+def _decode_w4a8_rotated_pytorch(q: Tensor, sr: Tensor, sc: Tensor, cb: Tensor, group_size: int = 16) -> Tensor:
+    """Pure-PyTorch decoder for 4-bit ComfyUI W4A8 bytes in rotated basis (CPU/Windows fallback)."""
+    u8 = q.view(torch.uint8)
+    lo = (u8 & 15).long()
+    hi = (u8 >> 4).long()
+    codes = torch.stack([lo, hi], dim=-1).reshape(*q.shape[:-1], q.shape[-1] * 2)
+    sr_exp = sr.float().repeat_interleave(group_size, dim=-1)
+    lv = cb.float()[codes]
+    val = torch.round(lv * sr_exp).clamp(-127.0, 127.0) * sc.float().unsqueeze(-1)
+    return val.to(torch.bfloat16)
+
+
+def _unpack_dyn124_rotated(
+    tier_id_sub: Tensor,
+    tier_slot_sub: Tensor,
+    t4_q: Tensor, t4_sr: Tensor, t4_sc: Tensor, cb4: Tensor, gs4: int,
+    t2_q: Tensor, t2_sr: Tensor, t2_sc: Tensor, cb2: Tensor, gs2: int,
+    t1_q: Tensor, t1_sr: Tensor, t1_sc: Tensor, gs1: int,
+    use_triton: bool = True,
+) -> Tensor:
+    """Unpack a mixed active expert subset of a single head from Dynamic {1,2,4}-bit banks into BF16 rotated."""
+    dev = t4_q.device
+    n_rows = int(t4_q.shape[1])
+    k_dim = int(t4_q.shape[2]) * 2
+    n_act = int(tier_id_sub.numel())
+    out = torch.empty((n_act, n_rows, k_dim), dtype=torch.bfloat16, device=dev)
+    can_triton = use_triton and triton is not None and dev.type == "cuda" and str(dev) not in _TRITON_FAILED_DEVICES
+
+    for tid_val in (4, 2, 1):
+        pos = (tier_id_sub == tid_val).nonzero().flatten()
+        if pos.numel() == 0:
+            continue
+        slots = tier_slot_sub.index_select(0, pos).long()
+        if tid_val == 4:
+            q_s = t4_q.index_select(0, slots)
+            sr_s = t4_sr.index_select(0, slots)
+            sc_s = t4_sc.index_select(0, slots)
+            u = _unpack_w4a8_rotated_triton(q_s, sr_s, sc_s, cb4, group_size=gs4) if can_triton else _decode_w4a8_rotated_pytorch(q_s, sr_s, sc_s, cb4, group_size=gs4)
+        elif tid_val == 2:
+            q_s = t2_q.index_select(0, slots)
+            sr_s = t2_sr.index_select(0, slots)
+            sc_s = t2_sc.index_select(0, slots)
+            u = _unpack_qtip_rotated_triton(q_s, sr_s, sc_s, cb2, group_size=gs2) if can_triton else _decode_qtip_pytorch(q_s, sr_s, sc_s, cb2, group_size=gs2)
+        else:
+            q_s = t1_q.index_select(0, slots)
+            sr_s = t1_sr.index_select(0, slots)
+            sc_s = t1_sc.index_select(0, slots)
+            u = _unpack_1bit_rotated_triton(q_s, sr_s, sc_s, group_size=gs1) if can_triton else _decode_1bit_pytorch(q_s, sr_s, sc_s, group_size=gs1)
+        out.index_copy_(0, pos, u)
+        del q_s, sr_s, sc_s, u
+    return out
+
+
+_DYN124_TENSOR_SFX = (
+    "weight_t4", "weight_s_rel_t4", "weight_s_channel_t4", "weight_codebook_t4",
+    "weight_t2", "weight_s_rel_t2", "weight_s_channel_t2", "weight_codebook_qtip",
+    "weight_t1", "weight_s_rel_t1", "weight_s_channel_t1",
+    "weight_tier_id", "weight_tier_slot",
+)
+_ALL_QUANT_SUFFIXES = (
+    "weight", "weight_b2", "weight_r2", "weight_idx", "weight_signs",
+    "weight_s_rel", "weight_s_channel", "weight_codebook",
+    "weight_codebook_b2", "weight_codebook_e8p", "weight_codebook_qtip",
+    *_DYN124_TENSOR_SFX, "comfy_quant",
+)
 
 
 def _grouped_mm_triton(x: Tensor, w: Tensor, tile_table: Tensor, bm: int) -> Tensor:
@@ -140,14 +707,20 @@ def _grouped_mm_triton(x: Tensor, w: Tensor, tile_table: Tensor, bm: int) -> Ten
     rows, k = x.shape
     _, n, _ = w.shape
     num_tiles = tile_table.shape[0]
-    bn = 64 if n >= 64 else 32
-    bk = 64 if k >= 64 else 32
+    cc_major = torch.cuda.get_device_capability(x.device)[0] if x.is_cuda else 0
+    if cc_major >= 10 and n >= 128 and (n % 128 == 0) and (k % 64 == 0):
+        # Verified fastest Blackwell SM120 config (RTX 5090 / RTX PRO 4500 / RTX PRO 6000)
+        bn, bk, num_warps, num_stages = 128, 64, 8, 3
+    else:
+        bn = 64 if n >= 64 else 32
+        bk = 64 if k >= 64 else 32
+        num_warps, num_stages = 4, 2
     out = torch.empty(rows, n, dtype=torch.bfloat16, device=x.device)
     grid = (num_tiles * (n // bn),)
     _grouped_gemm_kernel[grid](
         x, w, out, tile_table,
         N=n, K=k, BM=bm, BN=bn, BK=bk,
-        num_warps=4, num_stages=2,
+        num_warps=num_warps, num_stages=num_stages,
     )
     return out
 
@@ -419,11 +992,24 @@ def _can_use_triton(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device)[0] >= 8
 
 
+EXPERT_REUSE_MODE = "Expert Reuse (1.5x, Live Attn)"
+
 CACHE_MODES = [
     "Off (Exact)",
     "Fast (1.5x)",
     "Turbo (1.9x)",
+    EXPERT_REUSE_MODE,
 ]
+
+
+def moe_reuse_schedule(total_steps: int, warmup: int = 4) -> set[int]:
+    """0-based steps that reuse the prior step's MoE routed output while keeping Attention + MLP + Audio live.
+
+    For ``total_steps=16, warmup=4``, returns ``{4, 6, 8, 10, 12, 14}`` (10 full MoE SSD reads + 6 reuse steps).
+    Warmup steps ``0..warmup-1`` and final step ``total_steps-1`` are always full exact.
+    """
+    last = max(0, int(total_steps) - 1)
+    return {s for s in range(int(warmup), last) if (s - int(warmup)) % 2 == 0}
 
 _CACHE_PRESETS: dict[str, tuple[int, int, int, float]] = {
     # mode: (warmup_steps, tail_steps, max_consecutive_skips, h2_rel_l1_threshold)
@@ -435,7 +1021,16 @@ _CACHE_PRESETS: dict[str, tuple[int, int, int, float]] = {
 class StreamingMagi2Wrapper:
     """Streams MAGI-2 W4A8 layers using Triton grouped GEMM + activation-side Hadamard (with ck CUDA fallback)."""
 
-    _BITS_BY_FORMAT = {"w3a8_int8": 3, "asym_w4a8_int8": 4, "w5a8_int8": 5, "w6a8_int8": 6}
+    _BITS_BY_FORMAT = {
+        "quip_e8p_2bit": 2,
+        "qtip_tcq_2bit": 2,
+        "dyn_124_qtip": 2,
+        "w3a8_int8": 3,
+        "asym_w4a8_int8": 4,
+        "prog_w24_int8": 4,
+        "w5a8_int8": 5,
+        "w6a8_int8": 6,
+    }
 
     def __init__(
         self,
@@ -456,6 +1051,9 @@ class StreamingMagi2Wrapper:
         total_steps: int = 16,
         cache_alpha: float = 0.0,
         cache_threshold: float | None = None,
+        batch_size: int = 1,
+        loras: list[dict] | None = None,
+        prog_full_tail_steps: int = 4,
     ) -> None:
         self.model = model
         self.direct_io = bool(direct_io)
@@ -470,21 +1068,37 @@ class StreamingMagi2Wrapper:
         self.fast_grouped_mm = bool(fast_grouped_mm)
         self.interrupt_cb = interrupt_cb
         self.layer_progress_cb = layer_progress_cb
-        self.cache_mode = cache_mode if cache_mode in _CACHE_PRESETS else "Off (Exact)"
+        self.cache_mode = cache_mode if (cache_mode in _CACHE_PRESETS or cache_mode == EXPERT_REUSE_MODE) else "Off (Exact)"
         self.total_steps = max(1, int(total_steps))
+        self._expert_reuse_mode = self.cache_mode == EXPERT_REUSE_MODE
+        self._reuse_steps: set[int] = moe_reuse_schedule(self.total_steps) if self._expert_reuse_mode else set()
+        self._reuse_moe_this_step = False
+        self._capture_moe_this_step = False
+        self._moe_out_cache: dict[int, Tensor] = {}
+        self._moe_out_cache_batch: dict[int, list[Tensor]] = {}
+        self._lora_map: dict[str, list[tuple[Tensor, Tensor, float]]] = {}
+        if loras:
+            from .lora import load_lora_entries
+
+            self._lora_map = load_lora_entries(loras)
         self.cache_alpha = float(cache_alpha)
         self.cache_threshold_override = cache_threshold
+        self.batch_size = max(1, int(batch_size))
+        self.prog_full_tail_steps = max(0, int(prog_full_tail_steps))
 
         # Auto-cap RAM cache so consumer machines always retain >= 8 GiB free RAM
+        # (plus headroom for multi-clip CPU hidden states and First-Block Cache residuals)
+        extra_clips = max(0, self.batch_size - 1)
+        per_extra_gb = 2.8 if self.cache_mode in _CACHE_PRESETS else 1.4
+        self._ram_reserve_bytes = int((8.0 + per_extra_gb * extra_clips) * (1024**3))
         if self.ram_cache_bytes > 0:
             avail = _mem_available_bytes()
             if avail is not None:
-                reserve = 8 * (1024**3)
-                safe_cap = max(0, avail - reserve)
+                safe_cap = max(0, avail - self._ram_reserve_bytes)
                 if self.ram_cache_bytes > safe_cap:
                     print(
                         f"[MAGI2-W4A8] Capping ram_cache_gb from {self.ram_cache_bytes / (1024**3):.1f} GiB "
-                        f"to {safe_cap / (1024**3):.1f} GiB (leaving 8 GiB free host RAM).",
+                        f"to {safe_cap / (1024**3):.1f} GiB (leaving {self._ram_reserve_bytes / (1024**3):.1f} GiB free host RAM for batch={self.batch_size}).",
                         flush=True,
                     )
                     self.ram_cache_bytes = safe_cap
@@ -519,6 +1133,7 @@ class StreamingMagi2Wrapper:
 
         # First-Block Residual Caching state (kept on CPU -> 0.00 GiB extra VRAM!)
         moe_indices = [i for i, lyr in enumerate(self.model.block.layers) if hasattr(lyr.mlp, "moe_mlp")]
+        self._moe_indices: list[int] = moe_indices
         self._moe_first: int | None = moe_indices[0] if moe_indices else None
         self._moe_last: int | None = moe_indices[-1] if moe_indices else None
         self._dense_indices: set[int] = set(range(len(self.model.block.layers))) - set(moe_indices)
@@ -530,6 +1145,13 @@ class StreamingMagi2Wrapper:
         self._prev_h2_cpu: Tensor | None = None
         self._prev_r_cpu: Tensor | None = None
         self._prev2_r_cpu: Tensor | None = None
+        self._batch_prev_h2_cpu: list[Tensor] | None = None
+        self._batch_prev_r_cpu: list[Tensor] | None = None
+        self._batch_prev2_r_cpu: list[Tensor] | None = None
+        # Active modality slice boundaries for audio/text W4A16 outlier protection (SGLang Day-0 insight)
+        self._cur_v_len: int | None = None
+        self._cur_total_s: int | None = None
+        self._force_w4a16: bool = False
 
         for key in self.reader.keys():
             if key.startswith("block.layers."):
@@ -587,10 +1209,60 @@ class StreamingMagi2Wrapper:
         self._prev_h2_cpu = None
         self._prev_r_cpu = None
         self._prev2_r_cpu = None
+        self._batch_prev_h2_cpu = None
+        self._batch_prev_r_cpu = None
+        self._batch_prev2_r_cpu = None
+        self._moe_out_cache.clear()
+        self._moe_out_cache_batch.clear()
+        self._lora_map.clear()
+        if hasattr(self, "_batch_head_bufs"):
+            self._batch_head_bufs.clear()
         self.reader.close()
 
-    def _read_moe_pack(self, gu_prefix: str, dn_prefix: str) -> dict[str, Tensor | None]:
+    def _want_prog_full(self) -> bool:
+        return self._step_idx >= max(0, self.total_steps - self.prog_full_tail_steps)
+
+    def _read_moe_pack(
+        self, gu_prefix: str, dn_prefix: str, is_prog: bool = False, is_e8p: bool = False, is_qtip: bool = False
+    ) -> dict[str, Tensor | None]:
         read_big = self.reader.read_tensor_direct if self.reader.has_direct_io else (lambda n: self.reader.read_tensor(n, "cpu"))
+        if is_e8p:
+            return {
+                "gu_q": read_big(f"{gu_prefix}.weight_idx"),
+                "gu_sgn": read_big(f"{gu_prefix}.weight_signs"),
+                "gu_sr": read_big(f"{gu_prefix}.weight_s_rel"),
+                "gu_sc": self.reader.read_tensor(f"{gu_prefix}.weight_s_channel", "cpu"),
+                "gu_cb": self.reader.read_tensor(f"{gu_prefix}.weight_codebook_e8p", "cpu"),
+                "dn_q": read_big(f"{dn_prefix}.weight_idx"),
+                "dn_sgn": read_big(f"{dn_prefix}.weight_signs"),
+                "dn_sr": read_big(f"{dn_prefix}.weight_s_rel"),
+                "dn_sc": self.reader.read_tensor(f"{dn_prefix}.weight_s_channel", "cpu"),
+                "dn_cb": self.reader.read_tensor(f"{dn_prefix}.weight_codebook_e8p", "cpu"),
+            }
+        if is_qtip:
+            return {
+                "gu_q": read_big(f"{gu_prefix}.weight"),
+                "gu_sr": read_big(f"{gu_prefix}.weight_s_rel"),
+                "gu_sc": self.reader.read_tensor(f"{gu_prefix}.weight_s_channel", "cpu"),
+                "gu_cb": self.reader.read_tensor(f"{gu_prefix}.weight_codebook_qtip", "cpu"),
+                "dn_q": read_big(f"{dn_prefix}.weight"),
+                "dn_sr": read_big(f"{dn_prefix}.weight_s_rel"),
+                "dn_sc": self.reader.read_tensor(f"{dn_prefix}.weight_s_channel", "cpu"),
+                "dn_cb": self.reader.read_tensor(f"{dn_prefix}.weight_codebook_qtip", "cpu"),
+            }
+        if is_prog:
+            return {
+                "gu_q": read_big(f"{gu_prefix}.weight_b2"),
+                "gu_sr": read_big(f"{gu_prefix}.weight_s_rel"),
+                "gu_sc": self.reader.read_tensor(f"{gu_prefix}.weight_s_channel", "cpu"),
+                "gu_cb": self.reader.read_tensor(f"{gu_prefix}.weight_codebook_b2", "cpu"),
+                "gu_cb16": self.reader.read_tensor(f"{gu_prefix}.weight_codebook", "cpu"),
+                "dn_q": read_big(f"{dn_prefix}.weight_b2"),
+                "dn_sr": read_big(f"{dn_prefix}.weight_s_rel"),
+                "dn_sc": self.reader.read_tensor(f"{dn_prefix}.weight_s_channel", "cpu"),
+                "dn_cb": self.reader.read_tensor(f"{dn_prefix}.weight_codebook_b2", "cpu"),
+                "dn_cb16": self.reader.read_tensor(f"{dn_prefix}.weight_codebook", "cpu"),
+            }
         return {
             "gu_q": read_big(f"{gu_prefix}.weight"),
             "gu_sr": read_big(f"{gu_prefix}.weight_s_rel"),
@@ -606,13 +1278,16 @@ class StreamingMagi2Wrapper:
         while len(self._pinned_stage) <= slot:
             self._pinned_stage.append({})
         buf = self._pinned_stage[slot]
-        for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc"):
+        keys = ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc")
+        if ref_pack.get("gu_sgn") is not None and ref_pack.get("dn_sgn") is not None:
+            keys = (*keys, "gu_sgn", "dn_sgn")
+        for k in keys:
             src = ref_pack[k]
             assert src is not None
             want_shape = (count, *src.shape[1:])
             cur = buf.get(k)
             if cur is None or cur.shape != want_shape or cur.dtype != src.dtype:
-                buf[k] = torch.empty(want_shape, dtype=src.dtype, device="cpu", pin_memory=True)
+                buf[k] = alloc_exact_pinned(want_shape, src.dtype, pin_memory=True)
         return buf
 
     # inference_mode is thread-local: this runs on both the main and I/O threads, which share the staging buffers.
@@ -628,22 +1303,32 @@ class StreamingMagi2Wrapper:
     ) -> dict[str, Tensor]:
         count = e1 - e0
         if pack is not None:
+            pkeys = ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc")
+            if pack.get("gu_sgn") is not None and pack.get("dn_sgn") is not None:
+                pkeys = (*pkeys, "gu_sgn", "dn_sgn")
             if self.prefetch:
-                stage = self._ensure_pinned_stage(slot, pack, count)
-                for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc"):
-                    stage[k].copy_(pack[k][e0:e1])
+                with torch.inference_mode():
+                    stage = self._ensure_pinned_stage(slot, pack, count)
+                    for k in pkeys:
+                        stage[k].copy_(pack[k][e0:e1])
                 return stage
-            return {k: pack[k][e0:e1] for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc")}
+            return {k: pack[k][e0:e1] for k in pkeys}
 
         # Zero-cache streaming directly from disk into reusable pinned buffers (minimal host RAM!)
+        is_e8p = f"{gu_prefix}.weight_idx" in self.reader and f"{dn_prefix}.weight_idx" in self.reader
+        is_prog = (not is_e8p) and f"{gu_prefix}.weight_b2" in self.reader and f"{dn_prefix}.weight_b2" in self.reader
+        w_sfx = "weight_idx" if is_e8p else ("weight_b2" if is_prog else "weight")
         keys = {
-            "gu_q": f"{gu_prefix}.weight",
+            "gu_q": f"{gu_prefix}.{w_sfx}",
             "gu_sr": f"{gu_prefix}.weight_s_rel",
             "gu_sc": f"{gu_prefix}.weight_s_channel",
-            "dn_q": f"{dn_prefix}.weight",
+            "dn_q": f"{dn_prefix}.{w_sfx}",
             "dn_sr": f"{dn_prefix}.weight_s_rel",
             "dn_sc": f"{dn_prefix}.weight_s_channel",
         }
+        if is_e8p:
+            keys["gu_sgn"] = f"{gu_prefix}.weight_signs"
+            keys["dn_sgn"] = f"{dn_prefix}.weight_signs"
         if self.reader.has_direct_io:
             while len(self._direct_stage) <= slot:
                 self._direct_stage.append({})
@@ -670,7 +1355,7 @@ class StreamingMagi2Wrapper:
                 dtype_map = {"I8": torch.int8, "U8": torch.uint8, "F8_E4M3": torch.float8_e4m3fn, "F32": torch.float32, "BF16": torch.bfloat16}
                 dt = dtype_map[info["dtype"]]
                 if cur is None or cur.shape != want_shape or cur.dtype != dt:
-                    cur = torch.empty(want_shape, dtype=dt, device="cpu", pin_memory=True)
+                    cur = alloc_exact_pinned(want_shape, dt, pin_memory=True)
                     stage[k] = cur
                 self.reader.read_slice0_range(tname, e0, e1, device="cpu", out=cur)
             return stage
@@ -690,8 +1375,12 @@ class StreamingMagi2Wrapper:
             return p, gu_cb, dn_cb
 
         # Check if layer fits in VRAM cache or RAM cache; otherwise stream per-head directly from disk!
-        gu_cb_cpu = self.reader.read_tensor(f"{gu_prefix}.weight_codebook", "cpu") if f"{gu_prefix}.weight_codebook" in self.reader else None
-        dn_cb_cpu = self.reader.read_tensor(f"{dn_prefix}.weight_codebook", "cpu") if f"{dn_prefix}.weight_codebook" in self.reader else None
+        is_e8p = f"{gu_prefix}.weight_idx" in self.reader and f"{dn_prefix}.weight_idx" in self.reader
+        is_qtip = (not is_e8p) and f"{gu_prefix}.weight_codebook_qtip" in self.reader and f"{dn_prefix}.weight_codebook_qtip" in self.reader
+        is_prog = (not is_e8p) and (not is_qtip) and f"{gu_prefix}.weight_b2" in self.reader and f"{dn_prefix}.weight_b2" in self.reader
+        cb_sfx = "weight_codebook_e8p" if is_e8p else ("weight_codebook_qtip" if is_qtip else ("weight_codebook_b2" if is_prog else "weight_codebook"))
+        gu_cb_cpu = self.reader.read_tensor(f"{gu_prefix}.{cb_sfx}", "cpu") if f"{gu_prefix}.{cb_sfx}" in self.reader else None
+        dn_cb_cpu = self.reader.read_tensor(f"{dn_prefix}.{cb_sfx}", "cpu") if f"{dn_prefix}.{cb_sfx}" in self.reader else None
         gu_cb = gu_cb_cpu.to(self.device, dtype=torch.float32) if gu_cb_cpu is not None else None
         dn_cb = dn_cb_cpu.to(self.device, dtype=torch.float32) if dn_cb_cpu is not None else None
 
@@ -702,8 +1391,9 @@ class StreamingMagi2Wrapper:
 
         # Estimate packed layer byte size from safetensors header without reading it!
         est_bytes = 0
+        w_sfxs = ("weight_idx", "weight_signs") if is_e8p else (("weight_b2",) if is_prog else ("weight",))
         for pfx in (gu_prefix, dn_prefix):
-            for sfx in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook"):
+            for sfx in (*w_sfxs, "weight_s_rel", "weight_s_channel", "weight_codebook", "weight_codebook_b2", "weight_codebook_e8p", "weight_codebook_qtip"):
                 k = f"{pfx}.{sfx}"
                 if k in self.reader:
                     b0, b1 = self.reader.tensor_info(k)["data_offsets"]
@@ -714,7 +1404,7 @@ class StreamingMagi2Wrapper:
         if not can_vram and not can_ram:
             return None, gu_cb, dn_cb
 
-        pack = self._read_moe_pack(gu_prefix, dn_prefix)
+        pack = self._read_moe_pack(gu_prefix, dn_prefix, is_prog=is_prog, is_e8p=is_e8p, is_qtip=is_qtip)
         item_bytes = sum(_tensor_bytes(v) for v in pack.values())
         if can_vram and self._layer_moe_vram_bytes + item_bytes <= self.vram_cache_bytes:
             gpu_pack = {
@@ -726,9 +1416,9 @@ class StreamingMagi2Wrapper:
             return gpu_pack, gpu_pack["gu_cb"], gpu_pack["dn_cb"]
 
         if can_ram and self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes:
-            # Double-check free RAM before retaining ~6.6 GiB layer (leave 8 GiB headroom)
+            # Double-check free RAM before retaining ~6.6 GiB layer (leave headroom for batch states)
             avail = _mem_available_bytes()
-            if avail is None or avail - item_bytes >= 8 * (1024**3):
+            if avail is None or avail - item_bytes >= self._ram_reserve_bytes:
                 # When read via O_DIRECT, tensors are already standalone CPU RAM (no duplicate clone needed!)
                 ram_pack = pack if self.reader.has_direct_io else {k: (v.clone() if v is not None else None) for k, v in pack.items()}
                 self._layer_moe_ram[layer_idx] = ram_pack
@@ -737,10 +1427,12 @@ class StreamingMagi2Wrapper:
 
         return None, gu_cb, dn_cb
 
-    def _to_gpu_async(self, batch: dict[str, Tensor], slot: int = 0) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    def _to_gpu_async(self, batch: dict[str, Tensor], slot: int = 0):
         dev = self.device
+        gs_b = batch.get("gu_sgn")
+        ds_b = batch.get("dn_sgn")
         if batch["gu_q"].is_cuda:
-            return batch["gu_q"], batch["gu_sr"], batch["gu_sc"], batch["dn_q"], batch["dn_sr"], batch["dn_sc"]
+            return batch["gu_q"], batch["gu_sr"], batch["gu_sc"], batch["dn_q"], batch["dn_sr"], batch["dn_sc"], gs_b, ds_b
         if self._copy_stream is not None:
             compute_stream = torch.cuda.current_stream(dev)
             with torch.cuda.stream(self._copy_stream):
@@ -751,11 +1443,14 @@ class StreamingMagi2Wrapper:
                     batch["dn_q"].to(dev, non_blocking=True),
                     batch["dn_sr"].to(dev, non_blocking=True),
                     batch["dn_sc"].to(dev, non_blocking=True),
+                    gs_b.to(dev, non_blocking=True) if gs_b is not None else None,
+                    ds_b.to(dev, non_blocking=True) if ds_b is not None else None,
                 )
             # Allocated on the copy stream but read by compute kernels: without this, dropping the
             # tensors lets the allocator reuse/unmap their memory while those kernels are still queued.
             for t in out:
-                t.record_stream(compute_stream)
+                if t is not None:
+                    t.record_stream(compute_stream)
             ev = self._slot_events[slot]
             if ev is not None:
                 ev.record(self._copy_stream)
@@ -768,6 +1463,8 @@ class StreamingMagi2Wrapper:
             batch["dn_q"].to(dev),
             batch["dn_sr"].to(dev),
             batch["dn_sc"].to(dev),
+            gs_b.to(dev) if gs_b is not None else None,
+            ds_b.to(dev) if ds_b is not None else None,
         )
 
     def _wait_slot(self, slot: int) -> None:
@@ -777,13 +1474,46 @@ class StreamingMagi2Wrapper:
                 ev.synchronize()
             self._slot_pending[slot] = False
 
+    def _unpack_moe_slice(
+        self,
+        q: Tensor,
+        sr: Tensor,
+        sc: Tensor,
+        cb: Tensor,
+        gs: int,
+        is_prog: bool,
+        prefix: str,
+        e_abs0: int,
+        e_abs1: int,
+        active_indices: list[int] | None,
+        cb16: Tensor | None,
+        sgn: Tensor | None = None,
+        is_qtip: bool = False,
+    ) -> Tensor:
+        if sgn is not None:
+            return _unpack_quip_e8p_rotated_triton(q, sgn, sr, sc, cb, group_size=gs)
+        if is_qtip:
+            return _unpack_qtip_rotated_triton(q, sr, sc, cb, group_size=gs)
+        if not is_prog:
+            return _unpack_w4a8_rotated_triton(q, sr, sc, cb, group_size=gs)
+        if self._want_prog_full() and cb16 is not None:
+            r2_cpu = self.reader.read_slice0_range(f"{prefix}.weight_r2", e_abs0, e_abs1, device="cpu")
+            r2_gpu = r2_cpu.to(q.device)
+            if active_indices is not None:
+                idx_t = torch.tensor(active_indices, dtype=torch.long, device=q.device)
+                r2_gpu = r2_gpu.index_select(0, idx_t)
+            out = _unpack_prog_w24_full_triton(q, r2_gpu, sr, sc, cb16, group_size=gs)
+            del r2_gpu, r2_cpu
+            return out
+        return _unpack_prog_w2_rotated_triton(q, sr, sc, cb, group_size=gs)
+
     def _read_non_moe_dict(self, layer_idx: int) -> dict[str, Tensor]:
         markers = self._layer_markers.get(layer_idx, {})
         skip: set[str] = set()
         for prefix in markers:
             local_prefix = prefix.split(f"block.layers.{layer_idx}.", 1)[1]
             if local_prefix.endswith(("moe_mlp.W_gate_up", "moe_mlp.W_down")):
-                for sfx in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook", "comfy_quant"):
+                for sfx in _ALL_QUANT_SUFFIXES:
                     skip.add(f"{prefix}.{sfx}")
             else:
                 skip.add(f"{prefix}.comfy_quant")
@@ -824,7 +1554,7 @@ class StreamingMagi2Wrapper:
             item_bytes = sum(_tensor_bytes(v) for v in data.values())
             if self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes:
                 avail = _mem_available_bytes()
-                if avail is None or avail - item_bytes >= 8 * (1024**3):
+                if avail is None or avail - item_bytes >= self._ram_reserve_bytes:
                     self._layer_non_moe_cache[layer_idx] = (
                         data if self.reader.has_direct_io else {k: v.clone() for k, v in data.items()}
                     )
@@ -889,8 +1619,32 @@ class StreamingMagi2Wrapper:
         non_moe = self._get_non_moe_dict(layer_idx)
         dev = self.device
 
+        lora_attached: set[str] = set()
+
+        def _attach_lora(prefix_: str, local_prefix_: str) -> None:
+            if not self._lora_map or prefix_ not in self._lora_map or prefix_ in lora_attached:
+                return
+            from .lora import apply_lora_delta
+
+            mod_ = layer.get_submodule(local_prefix_)
+            key_fwd_ = (layer_idx, local_prefix_)
+            if key_fwd_ not in self._orig_linear_forwards:
+                self._orig_linear_forwards[key_fwd_] = mod_.forward
+            base_fn_ = mod_.forward
+            adapters_dev_ = [(a.to(dev), b.to(dev), sc_l) for a, b, sc_l in self._lora_map[prefix_]]
+
+            def _make_lora_linear(m, fn, adps):
+                def _lora_fwd(x: Tensor, sizes: list[int] | None = None) -> Tensor:
+                    base_out = fn(x, sizes) if m.num_modality > 1 else fn(x)
+                    return apply_lora_delta(base_out, x, sizes, m.num_modality, adps)
+
+                return _lora_fwd
+
+            mod_.forward = _make_lora_linear(mod_, base_fn_, adapters_dev_)
+            lora_attached.add(prefix_)
+
         for prefix, marker in markers.items():
-            for suffix in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook", "comfy_quant"):
+            for suffix in _ALL_QUANT_SUFFIXES:
                 consumed.add(f"{prefix}.{suffix}")
             local_prefix = prefix.split(f"block.layers.{layer_idx}.", 1)[1]
             if local_prefix.endswith(("moe_mlp.W_gate_up", "moe_mlp.W_down")):
@@ -914,9 +1668,26 @@ class StreamingMagi2Wrapper:
                 if key_fwd not in self._orig_linear_forwards:
                     self._orig_linear_forwards[key_fwd] = mod.forward
 
+                def _w4a16_linear(rows: Tensor, q_: Tensor, sr_: Tensor, sc_: Tensor, cb_: Tensor | None, gs_: int, rot_: int) -> Tensor:
+                    w_bf16 = dequant_w4a8(q_, sr_, sc_, cb_, group_size=gs_, convrot_groupsize=rot_, bits=4, out_dtype=torch.bfloat16)
+                    res_w = torch.nn.functional.linear(rows.to(torch.bfloat16), w_bf16).to(rows.dtype)
+                    del w_bf16
+                    return res_w
+
                 def _make_w4a8_linear(m, q_, sr_, sc_, cb_, gs_, rot_):
                     def _fwd(x: Tensor, sizes: list[int] | None = None) -> Tensor:
                         if m.num_modality == 1:
+                            if self._force_w4a16:
+                                return _w4a16_linear(x, q_, sr_, sc_, cb_, gs_, rot_)
+                            v_len = self._cur_v_len
+                            if v_len is not None and self._cur_total_s == x.shape[0] and 0 < v_len < x.shape[0]:
+                                out = x.new_empty(x.shape[0], q_.shape[0])
+                                out[:v_len].copy_(ck.w4a8_int8_linear(
+                                    x[:v_len], q_, sr_, sc_, codebook=cb_,
+                                    group_size=gs_, convrot_groupsize=rot_, out_dtype=x.dtype,
+                                ))
+                                out[v_len:].copy_(_w4a16_linear(x[v_len:], q_, sr_, sc_, cb_, gs_, rot_))
+                                return out
                             return ck.w4a8_int8_linear(
                                 x, q_, sr_, sc_, codebook=cb_,
                                 group_size=gs_, convrot_groupsize=rot_, out_dtype=x.dtype,
@@ -925,10 +1696,14 @@ class StreamingMagi2Wrapper:
                         for i, (rows, out_rows) in enumerate(zip(x.split(sizes), out.split(sizes))):
                             if rows.shape[0]:
                                 r0, r1 = i * m.out_features, (i + 1) * m.out_features
-                                out_rows.copy_(ck.w4a8_int8_linear(
-                                    rows, q_[r0:r1], sr_[r0:r1], sc_[r0:r1], codebook=cb_,
-                                    group_size=gs_, convrot_groupsize=rot_, out_dtype=x.dtype,
-                                ))
+                                # Modality 0 = VIDEO (fast W4A8 INT8); modalities > 0 = AUDIO & TEXT (~35x outliers -> exact W4A16/BF16!)
+                                if i == 0 and not self._force_w4a16:
+                                    out_rows.copy_(ck.w4a8_int8_linear(
+                                        rows, q_[r0:r1], sr_[r0:r1], sc_[r0:r1], codebook=cb_,
+                                        group_size=gs_, convrot_groupsize=rot_, out_dtype=x.dtype,
+                                    ))
+                                else:
+                                    out_rows.copy_(_w4a16_linear(rows, q_[r0:r1], sr_[r0:r1], sc_[r0:r1], cb_, gs_, rot_))
                         return out
                     return _fwd
 
@@ -938,13 +1713,38 @@ class StreamingMagi2Wrapper:
                 _set_module_param(layer, f"{local_prefix}.weight", w)
                 del q, sr, sc, cb
 
+            _attach_lora(prefix, local_prefix)
+
         for key in self._layer_keys.get(layer_idx, ()):
             if key in consumed:
                 continue
             local_key = key.split(f"block.layers.{layer_idx}.", 1)[1]
             _set_module_param(layer, local_key, non_moe[key].to(dev, non_blocking=False))
+            if self._lora_map and key.endswith(".weight"):
+                _attach_lora(key.removesuffix(".weight"), local_key.removesuffix(".weight"))
 
         if hasattr(layer.mlp, "moe_mlp"):
+            reuse_here = self._reuse_moe_this_step and (
+                layer_idx in self._moe_out_cache or layer_idx in self._moe_out_cache_batch
+            )
+            if reuse_here:
+                mlp_mod = layer.mlp
+                if hasattr(mlp_mod, "shared_gate_up_proj") and hasattr(mlp_mod, "modality_gate_up_proj"):
+                    self._orig_mlp_forwards[layer_idx] = mlp_mod.forward
+
+                    def _make_reuse_moe_mlp(m, li: int):
+                        def _reuse_moe_mlp(x: Tensor, ctx) -> Tensor:
+                            sizes = list(ctx.sizes)
+                            x_norm = m.pre_norm(x, sizes)
+                            routed = self._moe_out_cache[li].to(device=x_norm.device, dtype=x_norm.dtype, non_blocking=False).clone()
+                            return self._add_shared_and_modality_ffn(m, x_norm, routed, sizes)
+
+                        return _reuse_moe_mlp
+
+                    mlp_mod.forward = _make_reuse_moe_mlp(mlp_mod, layer_idx)
+                self._prefetch_next_non_moe(layer_idx + 1)
+                return
+
             from inference.model.magi2 import swiglu7, swiglu7_pair  # type: ignore
 
             moe = layer.mlp.moe_mlp
@@ -960,13 +1760,52 @@ class StreamingMagi2Wrapper:
             dn_gs = int(dn_marker.get("group_size", 16))
             gu_rot = int(gu_marker.get("convrot_groupsize", 256))
             dn_rot = int(dn_marker.get("convrot_groupsize", 256))
+            is_prog = gu_marker.get("format") == "prog_w24_int8" and dn_marker.get("format") == "prog_w24_int8"
+            is_e8p = gu_marker.get("format") == "quip_e8p_2bit" and dn_marker.get("format") == "quip_e8p_2bit"
+            is_qtip = gu_marker.get("format") == "qtip_tcq_2bit" and dn_marker.get("format") == "qtip_tcq_2bit"
+            is_dyn124 = gu_marker.get("format") == "dyn_124_qtip" and dn_marker.get("format") == "dyn_124_qtip"
+            if is_dyn124:
+                self._install_dyn124_experts(layer_idx, moe, gu_prefix, dn_prefix, gu_marker, dn_marker)
+                self._prefetch_next_non_moe(layer_idx + 1)
+                mlp_mod = layer.mlp
+                if hasattr(mlp_mod, "shared_gate_up_proj") and hasattr(mlp_mod, "modality_gate_up_proj"):
+                    self._orig_mlp_forwards[layer_idx] = mlp_mod.forward
+
+                    def _make_chunked_moe_mlp_d124(m, li: int):
+                        def _chunked_moe_mlp(x: Tensor, ctx) -> Tensor:
+                            sizes = list(ctx.sizes)
+                            x_norm = m.pre_norm(x, sizes)
+                            routed = m.merge_linear(m.moe_mlp(m.split_linear(x_norm)))
+                            if self._capture_moe_this_step:
+                                need_b = routed.numel() * 2
+                                avail = _mem_available_bytes()
+                                if avail is None or avail - need_b >= 4 * (1024**3):
+                                    self._moe_out_cache[li] = routed.detach().to(device="cpu", dtype=torch.bfloat16)
+                            return self._add_shared_and_modality_ffn(m, x_norm, routed, sizes)
+
+                        return _chunked_moe_mlp
+
+                    mlp_mod.forward = _make_chunked_moe_mlp_d124(mlp_mod, layer_idx)
+                return
             pack, gu_cb, dn_cb = self._get_layer_moe_source(layer_idx, gu_prefix, dn_prefix)
+            gu_cb16 = (
+                pack["gu_cb16"] if (is_prog and pack is not None and "gu_cb16" in pack and pack["gu_cb16"] is not None)
+                else (self.reader.read_tensor(f"{gu_prefix}.weight_codebook", dev).float() if is_prog else None)
+            )
+            dn_cb16 = (
+                pack["dn_cb16"] if (is_prog and pack is not None and "dn_cb16" in pack and pack["dn_cb16"] is not None)
+                else (self.reader.read_tensor(f"{dn_prefix}.weight_codebook", dev).float() if is_prog else None)
+            )
             f_dim = moe.d_expert
             dev = self.device
             copy_stream = self._copy_stream
             io_pool = self._io_pool
             epb = self.experts_per_batch
-            use_4bit_cuda = use_cuda_w4a8 and gu_bits == 4 and dn_bits == 4
+            use_4bit_cuda = use_cuda_w4a8 and (
+                (gu_bits == 4 and dn_bits == 4)
+                or (gu_marker.get("format") == "quip_e8p_2bit" and dn_marker.get("format") == "quip_e8p_2bit")
+                or is_qtip
+            )
             want_triton = self.fast_grouped_mm and use_4bit_cuda and gu_cb is not None and dn_cb is not None and _can_use_triton(dev)
 
             def _batched_experts(x: Tensor, probs: Tensor, ids: Tensor) -> Tensor:
@@ -1068,10 +1907,12 @@ class StreamingMagi2Wrapper:
                         dn_q = pack["dn_q"][e0:e1]
                         dn_sr = pack["dn_sr"][e0:e1]
                         dn_sc = pack["dn_sc"][e0:e1]
+                        gu_sgn = pack["gu_sgn"][e0:e1] if pack.get("gu_sgn") is not None else None
+                        dn_sgn = pack["dn_sgn"][e0:e1] if pack.get("dn_sgn") is not None else None
                     else:
                         if copy_stream is not None:
                             torch.cuda.current_stream(dev).wait_stream(copy_stream)
-                        gu_q, gu_sr, gu_sc, dn_q, dn_sr, dn_sc = cur_gpu
+                        gu_q, gu_sr, gu_sc, dn_q, dn_sr, dn_sc, gu_sgn, dn_sgn = cur_gpu
                         if t_idx + 1 < len(tasks):
                             next_slot = (t_idx + 1) % 2
                             if pending_fut is not None:
@@ -1113,13 +1954,19 @@ class StreamingMagi2Wrapper:
                                 if len(active_local) == len(c_slice):
                                     gq, gsr, gsc = gu_q[lo:hi], gu_sr[lo:hi], gu_sc[lo:hi]
                                     dq, dsr, dsc = dn_q[lo:hi], dn_sr[lo:hi], dn_sc[lo:hi]
+                                    gsn = gu_sgn[lo:hi] if gu_sgn is not None else None
+                                    dsn = dn_sgn[lo:hi] if dn_sgn is not None else None
+                                    act_rel = None
                                 else:
                                     idx_t = torch.tensor([lo + a for a in active_local], dtype=torch.long, device=dev)
                                     gq, gsr, gsc = gu_q.index_select(0, idx_t), gu_sr.index_select(0, idx_t), gu_sc.index_select(0, idx_t)
                                     dq, dsr, dsc = dn_q.index_select(0, idx_t), dn_sr.index_select(0, idx_t), dn_sc.index_select(0, idx_t)
+                                    gsn = gu_sgn.index_select(0, idx_t) if gu_sgn is not None else None
+                                    dsn = dn_sgn.index_select(0, idx_t) if dn_sgn is not None else None
+                                    act_rel = active_local
 
-                                w_gu_rot = _unpack_w4a8_rotated_triton(gq, gsr, gsc, gu_cb, group_size=gu_gs)
-                                w_dn_rot = _unpack_w4a8_rotated_triton(dq, dsr, dsc, dn_cb, group_size=dn_gs)
+                                w_gu_rot = self._unpack_moe_slice(gq, gsr, gsc, gu_cb, gu_gs, is_prog, gu_prefix, e0 + lo, e0 + hi, act_rel, gu_cb16, sgn=gsn, is_qtip=is_qtip)
+                                w_dn_rot = self._unpack_moe_slice(dq, dsr, dsc, dn_cb, dn_gs, is_prog, dn_prefix, e0 + lo, e0 + hi, act_rel, dn_cb16, sgn=dsn, is_qtip=is_qtip)
 
                                 # Bound FP32/BF16 SwiGLU intermediates when a hot expert attracts many tokens
                                 for s_off in range(0, n_tok, hot_limit):
@@ -1158,7 +2005,21 @@ class StreamingMagi2Wrapper:
                         sub_inputs = head_x.index_select(0, sub_toks)
                         sub_outputs = torch.empty_like(sub_inputs)
                         start = 0
-                        if use_4bit_cuda:
+                        if is_qtip:
+                            for e, n in enumerate(sub_counts):
+                                if n:
+                                    rows_rot = rotate_groups(sub_inputs[start : start + n], gu_rot)
+                                    w_gu_e = _decode_qtip_pytorch(
+                                        gu_q[e : e + 1], gu_sr[e : e + 1], gu_sc[e : e + 1], gu_cb, group_size=gu_gs
+                                    )[0].to(x.dtype)
+                                    w_dn_e = _decode_qtip_pytorch(
+                                        dn_q[e : e + 1], dn_sr[e : e + 1], dn_sc[e : e + 1], dn_cb, group_size=dn_gs
+                                    )[0].to(x.dtype)
+                                    hidden = swiglu7(rows_rot @ w_gu_e.t()).to(x.dtype)
+                                    hidden_rot = rotate_groups(hidden, dn_rot)
+                                    sub_outputs[start : start + n] = hidden_rot @ w_dn_e.t()
+                                    start += n
+                        elif use_4bit_cuda and not is_e8p:
                             for e, n in enumerate(sub_counts):
                                 if n:
                                     rows = sub_inputs[start : start + n]
@@ -1202,41 +2063,21 @@ class StreamingMagi2Wrapper:
                 self._orig_mlp_forwards[layer_idx] = mlp_mod.forward
                 tchunk = self.token_chunk
 
-                def _make_chunked_moe_mlp(m):
+                def _make_chunked_moe_mlp(m, li: int):
                     def _chunked_moe_mlp(x: Tensor, ctx) -> Tensor:
                         sizes = list(ctx.sizes)
-                        num_mod = len(sizes)
                         x_norm = m.pre_norm(x, sizes)
                         routed = m.merge_linear(m.moe_mlp(m.split_linear(x_norm)))
-                        # Chunk shared expert FFN across all rows
-                        n_all = x_norm.shape[0]
-                        for c0 in range(0, n_all, tchunk):
-                            c1 = min(c0 + tchunk, n_all)
-                            gu = m.shared_gate_up_proj(x_norm[c0:c1])
-                            h = _swiglu7_fast(gu).to(x_norm.dtype)
-                            del gu
-                            routed[c0:c1].add_(m.shared_down_proj(h))
-                            del h
-                        # Chunk modality-specific expert FFN per modality slice
-                        offset = 0
-                        for j, sz in enumerate(sizes):
-                            if sz <= 0:
-                                continue
-                            for c0 in range(0, sz, tchunk):
-                                c1 = min(c0 + tchunk, sz)
-                                n = c1 - c0
-                                sub_sizes = [n if k == j else 0 for k in range(num_mod)]
-                                gu = m.modality_gate_up_proj(x_norm[offset + c0 : offset + c1], sub_sizes)
-                                h = _swiglu7_fast(gu).to(x_norm.dtype)
-                                del gu
-                                routed[offset + c0 : offset + c1].add_(m.modality_down_proj(h, sub_sizes))
-                                del h
-                            offset += sz
-                        return routed
+                        if self._capture_moe_this_step:
+                            need_b = routed.numel() * 2
+                            avail = _mem_available_bytes()
+                            if avail is None or avail - need_b >= 4 * (1024**3):
+                                self._moe_out_cache[li] = routed.detach().to(device="cpu", dtype=torch.bfloat16)
+                        return self._add_shared_and_modality_ffn(m, x_norm, routed, sizes)
 
                     return _chunked_moe_mlp
 
-                mlp_mod.forward = _make_chunked_moe_mlp(mlp_mod)
+                mlp_mod.forward = _make_chunked_moe_mlp(mlp_mod, layer_idx)
         elif hasattr(layer.mlp, "gate_up_proj") and hasattr(layer.mlp, "down_proj"):
             from inference.model.magi2 import swiglu7  # type: ignore
 
@@ -1300,8 +2141,25 @@ class StreamingMagi2Wrapper:
             self._next_head0_idx = None
             self._next_head0_range = None
 
-    def _maybe_skip_moe(self, x_in: Tensor) -> Tensor | None:
-        """First-Block Residual Cache: after leading dense layers, reuse MoE residual R = h_last - h_first if drift is small."""
+    @staticmethod
+    def _modality_rel_l1(cur: Tensor, prev: Tensor, ctx=None) -> tuple[float, float]:
+        """Compute (video_rel_l1, audio_rel_l1) ignoring text & padding tokens."""
+        sizes = getattr(ctx, "sizes", None) if ctx is not None else None
+        if sizes and len(sizes) >= 1 and 0 < int(sizes[0]) <= cur.shape[0]:
+            v_len = int(sizes[0])
+            cv, pv = cur[:v_len].float(), prev[:v_len].float()
+            v_delta = float((cv - pv).abs().mean() / pv.abs().mean().clamp(min=1e-6))
+            a_delta = 0.0
+            if len(sizes) >= 2 and int(sizes[1]) > 0 and v_len + int(sizes[1]) <= cur.shape[0]:
+                a_len = int(sizes[1])
+                ca, pa = cur[v_len : v_len + a_len].float(), prev[v_len : v_len + a_len].float()
+                a_delta = float((ca - pa).abs().mean() / pa.abs().mean().clamp(min=1e-6))
+            return v_delta, a_delta
+        cf, pf = cur.float(), prev.float()
+        return float((cf - pf).abs().mean() / pf.abs().mean().clamp(min=1e-6)), 0.0
+
+    def _maybe_skip_moe(self, x_in: Tensor, ctx=None) -> Tensor | None:
+        """Modality-aware audio-guarded First-Block Residual Cache: skips MoE only when BOTH video and audio drift are small."""
         if self.cache_mode not in _CACHE_PRESETS or self._moe_first is None or self._moe_last is None:
             return None
         warmup, tail, max_consec, thr_default = _CACHE_PRESETS[self.cache_mode]
@@ -1317,9 +2175,9 @@ class StreamingMagi2Wrapper:
         if not can_check:
             return None
         cur_h2 = x_in.detach().to(device="cpu", dtype=torch.bfloat16)
-        prev_h2 = self._prev_h2_cpu
-        rel_l1 = float((cur_h2.float() - prev_h2.float()).abs().mean() / prev_h2.float().abs().mean().clamp(min=1e-6))
-        if rel_l1 > thr:
+        v_delta, a_delta = self._modality_rel_l1(cur_h2, self._prev_h2_cpu, ctx)
+        a_thr = thr * 1.15
+        if v_delta > thr or a_delta > a_thr:
             return None
         self._drain_prefetches()
         self._skip_moe_this_step = True
@@ -1330,7 +2188,8 @@ class StreamingMagi2Wrapper:
             r_pred = r_pred + self.cache_alpha * (r_pred - self._prev2_r_cpu.float())
         print(
             f"[MAGI2-W4A8]   Step {step + 1:02d}/{self.total_steps:02d}: First-Block Cache HIT "
-            f"(h2_delta={rel_l1:.4f} <= {thr:.3f}, skip {self._moe_first}..{self._moe_last}, skips={self._total_skips})",
+            f"(v_delta={v_delta:.4f} <= {thr:.3f}, a_delta={a_delta:.4f} <= {a_thr:.3f}, "
+            f"skip {self._moe_first}..{self._moe_last}, skips={self._total_skips})",
             flush=True,
         )
         return (x_in.float() + r_pred.to(device=x_in.device, dtype=torch.float32)).to(x_in.dtype)
@@ -1341,6 +2200,7 @@ class StreamingMagi2Wrapper:
 
         for i, layer in enumerate(self.model.block.layers):
             orig_forward = layer.forward
+            layer.__dict__["_magi2_orig_fwd"] = orig_forward
 
             def _make_wrapped(idx: int, fn: Callable):
                 def _wrapped(*args, **kwargs):
@@ -1348,11 +2208,26 @@ class StreamingMagi2Wrapper:
                         self.interrupt_cb()
                     if not self._first_step_done and idx == 0:
                         self._first_step_t0 = time.time()
+                    if self._expert_reuse_mode and idx == 0:
+                        self._reuse_moe_this_step = (
+                            self._step_idx in self._reuse_steps
+                            and len(self._moe_out_cache) == len(self._moe_indices)
+                        )
+                        self._capture_moe_this_step = (self._step_idx + 1) in self._reuse_steps
+                        if self._reuse_moe_this_step:
+                            self._drain_prefetches()
+                            self._total_skips += 1
+                            print(
+                                f"[MAGI2-W4A8]   Step {self._step_idx + 1:02d}/{self.total_steps:02d}: "
+                                f"Expert Reuse HIT (live Attention + Shared/Modality MLP + Audio, 0 MoE SSD reads, skips={self._total_skips})",
+                                flush=True,
+                            )
+                    ctx_arg = args[2] if len(args) >= 3 else kwargs.get("ctx")
 
                     # First-Block Residual Cache: decide at first MoE layer whether to skip the MoE stack
                     if cache_on and idx == self._moe_first:
                         self._skip_moe_this_step = False
-                        skipped_out = self._maybe_skip_moe(args[0])
+                        skipped_out = self._maybe_skip_moe(args[0], ctx=ctx_arg)
                         if skipped_out is not None:
                             if self.layer_progress_cb is not None:
                                 self.layer_progress_cb(idx + 1, total_layers)
@@ -1364,21 +2239,28 @@ class StreamingMagi2Wrapper:
                             self.layer_progress_cb(idx + 1, total_layers)
                         return args[0]
 
+                    prev_v, prev_s = self._cur_v_len, self._cur_total_s
+                    if ctx_arg is not None and getattr(ctx_arg, "sizes", None):
+                        self._cur_v_len = int(ctx_arg.sizes[0])
+                        self._cur_total_s = int(args[0].shape[0])
                     self._load_layer(idx)
                     try:
                         res = fn(*args, **kwargs)
                     finally:
                         self._unload_layer(idx)
+                        self._cur_v_len, self._cur_total_s = prev_v, prev_s
 
                     if cache_on and idx == self._moe_last and not self._skip_moe_this_step and self._cur_h2_cpu is not None:
                         r_new = (res.detach().to(device="cpu", dtype=torch.bfloat16).float() - self._cur_h2_cpu.float()).to(torch.bfloat16)
                         self._prev_h2_cpu = self._cur_h2_cpu
                         self._cur_h2_cpu = None
-                        self._prev2_r_cpu = self._prev_r_cpu
+                        self._prev2_r_cpu = self._prev_r_cpu if self.cache_alpha != 0.0 else None
                         self._prev_r_cpu = r_new
 
                     if idx == total_layers - 1:
                         self._skip_moe_this_step = False
+                        self._reuse_moe_this_step = False
+                        self._capture_moe_this_step = False
                         self._step_idx += 1
 
                     if self.layer_progress_cb is not None:
@@ -1398,3 +2280,900 @@ class StreamingMagi2Wrapper:
                 return _wrapped
 
             layer.forward = _make_wrapped(i, orig_forward)
+
+    def _add_shared_and_modality_ffn(self, mlp_mod: torch.nn.Module, x_norm: Tensor, routed: Tensor, sizes: list[int]) -> Tensor:
+        """Add chunked shared FFN + chunked modality FFN (with W4A16 audio/text outlier protection) into ``routed``."""
+        tchunk = self.token_chunk
+        num_mod = len(sizes)
+        n_all = x_norm.shape[0]
+        v_split = int(sizes[0]) if sizes and 0 < int(sizes[0]) < n_all else n_all
+        for c0 in range(0, v_split, tchunk):
+            c1 = min(c0 + tchunk, v_split)
+            gu = mlp_mod.shared_gate_up_proj(x_norm[c0:c1])
+            h = _swiglu7_fast(gu).to(x_norm.dtype)
+            del gu
+            routed[c0:c1].add_(mlp_mod.shared_down_proj(h))
+            del h
+        if v_split < n_all:
+            prev_f = self._force_w4a16
+            self._force_w4a16 = True
+            try:
+                for c0 in range(v_split, n_all, tchunk):
+                    c1 = min(c0 + tchunk, n_all)
+                    gu = mlp_mod.shared_gate_up_proj(x_norm[c0:c1])
+                    h = _swiglu7_fast(gu).to(x_norm.dtype)
+                    del gu
+                    routed[c0:c1].add_(mlp_mod.shared_down_proj(h))
+                    del h
+            finally:
+                self._force_w4a16 = prev_f
+        offset = 0
+        for j, sz in enumerate(sizes):
+            if sz <= 0:
+                continue
+            for c0 in range(0, sz, tchunk):
+                c1 = min(c0 + tchunk, sz)
+                n = c1 - c0
+                sub_sizes = [n if k == j else 0 for k in range(num_mod)]
+                gu = mlp_mod.modality_gate_up_proj(x_norm[offset + c0 : offset + c1], sub_sizes)
+                h = _swiglu7_fast(gu).to(x_norm.dtype)
+                del gu
+                routed[offset + c0 : offset + c1].add_(mlp_mod.modality_down_proj(h, sub_sizes))
+                del h
+            offset += sz
+        return routed
+
+    def _run_chunked_moe_mlp_tail(self, mlp_mod: torch.nn.Module, x_norm: Tensor, moe_out_flat: Tensor, sizes: list[int]) -> Tensor:
+        """Compute ``merge_linear(moe_out) + chunked shared FFN + chunked modality FFN``."""
+        routed = mlp_mod.merge_linear(moe_out_flat)
+        return self._add_shared_and_modality_ffn(mlp_mod, x_norm, routed, sizes)
+
+    def _get_dyn124_layer_source(self, layer_idx: int, gu_prefix: str, dn_prefix: str) -> dict[str, Tensor] | None:
+        """Return full cached Dynamic {1,2,4}-bit layer pack (VRAM or RAM), or None to stream per-head."""
+        if layer_idx in self._layer_moe_vram:
+            return self._layer_moe_vram[layer_idx]
+        if layer_idx in self._layer_moe_ram:
+            return self._layer_moe_ram[layer_idx]
+        if self.vram_cache_bytes <= 0 and self.ram_cache_bytes <= 0:
+            return None
+
+        est_bytes = 0
+        for pfx in (gu_prefix, dn_prefix):
+            for sfx in _DYN124_TENSOR_SFX:
+                k = f"{pfx}.{sfx}"
+                if k in self.reader:
+                    b0, b1 = self.reader.tensor_info(k)["data_offsets"]
+                    est_bytes += b1 - b0
+        can_vram = self.vram_cache_bytes > 0 and (self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes)
+        can_ram = self.ram_cache_bytes > 0 and (self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + est_bytes <= self.ram_cache_bytes)
+        if not can_vram and not can_ram:
+            return None
+
+        read_big = self.reader.read_tensor_direct if self.reader.has_direct_io else (lambda n: self.reader.read_tensor(n, "cpu"))
+        pack: dict[str, Tensor] = {}
+        for side, pfx in (("gu", gu_prefix), ("dn", dn_prefix)):
+            for sfx in _DYN124_TENSOR_SFX:
+                k = f"{pfx}.{sfx}"
+                big = sfx in ("weight_t4", "weight_t2", "weight_t1", "weight_s_rel_t4", "weight_s_rel_t2", "weight_s_rel_t1")
+                pack[f"{side}_{sfx}"] = read_big(k) if big else self.reader.read_tensor(k, "cpu")
+        item_bytes = sum(_tensor_bytes(v) for v in pack.values())
+        if can_vram and self._layer_moe_vram_bytes + item_bytes <= self.vram_cache_bytes:
+            gpu_pack = {
+                k: v.to(self.device, dtype=torch.float32 if "codebook" in k else v.dtype)
+                for k, v in pack.items()
+            }
+            self._layer_moe_vram[layer_idx] = gpu_pack
+            self._layer_moe_vram_bytes += item_bytes
+            return gpu_pack
+        if can_ram and self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes:
+            avail = _mem_available_bytes()
+            if avail is None or avail - item_bytes >= self._ram_reserve_bytes:
+                ram_pack = pack if self.reader.has_direct_io else {k: v.clone() for k, v in pack.items()}
+                self._layer_moe_ram[layer_idx] = ram_pack
+                self._layer_moe_ram_bytes += item_bytes
+                return ram_pack
+        return None
+
+    def _fetch_dyn124_head_gpu(
+        self, pack: dict[str, Tensor] | None, gu_prefix: str, dn_prefix: str, h: int, n4: int, n2: int, n1: int, E: int
+    ) -> dict[str, Tensor]:
+        dev = self.device
+        out: dict[str, Tensor] = {}
+        slices = {
+            "t4": (h * n4, (h + 1) * n4),
+            "t2": (h * n2, (h + 1) * n2),
+            "t1": (h * n1, (h + 1) * n1),
+            "meta": (h * E, (h + 1) * E),
+        }
+        if pack is not None:
+            for side in ("gu", "dn"):
+                for tier, (a, b) in (("t4", slices["t4"]), ("t2", slices["t2"]), ("t1", slices["t1"])):
+                    for stem in ("weight", "weight_s_rel", "weight_s_channel"):
+                        src = pack[f"{side}_{stem}_{tier}"][a:b]
+                        out[f"{side}_{stem}_{tier}"] = src if src.is_cuda else src.to(dev, non_blocking=False)
+                for mkey in ("weight_tier_id", "weight_tier_slot"):
+                    src = pack[f"{side}_{mkey}"][slices["meta"][0] : slices["meta"][1]]
+                    out[f"{side}_{mkey}"] = src if src.is_cuda else src.to(dev, non_blocking=False)
+                for cbk in ("weight_codebook_t4", "weight_codebook_qtip"):
+                    src = pack[f"{side}_{cbk}"]
+                    out[f"{side}_{cbk}"] = src if src.is_cuda else src.to(dev, dtype=torch.float32)
+            return out
+
+        for side, pfx in (("gu", gu_prefix), ("dn", dn_prefix)):
+            for tier, (a, b) in (("t4", slices["t4"]), ("t2", slices["t2"]), ("t1", slices["t1"])):
+                for stem in ("weight", "weight_s_rel", "weight_s_channel"):
+                    out[f"{side}_{stem}_{tier}"] = self.reader.read_slice0_range(f"{pfx}.{stem}_{tier}", a, b, device=dev)
+            for mkey in ("weight_tier_id", "weight_tier_slot"):
+                a, b = slices["meta"]
+                out[f"{side}_{mkey}"] = self.reader.read_slice0_range(f"{pfx}.{mkey}", a, b, device=dev)
+            for cbk in ("weight_codebook_t4", "weight_codebook_qtip"):
+                out[f"{side}_{cbk}"] = self.reader.read_tensor(f"{pfx}.{cbk}", dev).float()
+        return out
+
+    def _install_dyn124_experts(
+        self, layer_idx: int, moe: torch.nn.Module, gu_prefix: str, dn_prefix: str, gu_marker: dict, dn_marker: dict
+    ) -> None:
+        from inference.model.magi2 import swiglu7  # type: ignore
+
+        dev = self.device
+        epb = self.experts_per_batch
+        n4, n2, n1 = int(gu_marker["n4"]), int(gu_marker["n2"]), int(gu_marker["n1"])
+        gs4, gs2, gs1 = int(gu_marker.get("group_size_t4", 16)), int(gu_marker.get("group_size_t2", 64)), int(gu_marker.get("group_size_t1", 64))
+        gu_rot = int(gu_marker.get("convrot_groupsize", 256))
+        dn_rot = int(dn_marker.get("convrot_groupsize", 256))
+        pack = self._get_dyn124_layer_source(layer_idx, gu_prefix, dn_prefix)
+
+        def _dyn_experts(x: Tensor, probs: Tensor, ids: Tensor) -> Tensor:
+            S, lH, d = x.shape
+            E = moe.num_experts
+            out = torch.zeros(S, lH, d, dtype=torch.float32, device=dev)
+            use_triton_now = self.fast_grouped_mm and _can_use_triton(dev) and x.dtype == torch.bfloat16
+            hot_limit = max(2048, self.token_chunk * 8)
+
+            for h in range(lH):
+                if moe.head_start + h >= moe.num_heads:
+                    continue
+                if self.interrupt_cb is not None:
+                    self.interrupt_cb()
+                hd = self._fetch_dyn124_head_gpu(pack, gu_prefix, dn_prefix, h, n4, n2, n1, E)
+                flat = ids[h].flatten()
+                order = torch.argsort(flat, stable=True)
+                tokens = order // moe.top_k
+                weights = probs[h].flatten()[order]
+                counts = torch.bincount(flat, minlength=E).tolist()
+                head_x = x[:, h]
+                head_x_rot = rotate_groups(head_x, gu_rot).contiguous() if use_triton_now else None
+
+                sub_out_all = torch.empty(tokens.numel(), d, dtype=x.dtype, device=dev)
+                tok_cursor = 0
+                for lo in range(0, E, epb):
+                    hi = min(lo + epb, E)
+                    c_slice = counts[lo:hi]
+                    n_tok = sum(c_slice)
+                    if n_tok == 0:
+                        continue
+                    active_local = [lo + i for i, c in enumerate(c_slice) if c > 0]
+                    active_counts = [counts[e_i] for e_i in active_local]
+                    act_t = torch.tensor(active_local, dtype=torch.long, device=dev)
+                    w_gu_rot = _unpack_dyn124_rotated(
+                        hd["gu_weight_tier_id"].index_select(0, act_t),
+                        hd["gu_weight_tier_slot"].index_select(0, act_t),
+                        hd["gu_weight_t4"], hd["gu_weight_s_rel_t4"], hd["gu_weight_s_channel_t4"], hd["gu_weight_codebook_t4"], gs4,
+                        hd["gu_weight_t2"], hd["gu_weight_s_rel_t2"], hd["gu_weight_s_channel_t2"], hd["gu_weight_codebook_qtip"], gs2,
+                        hd["gu_weight_t1"], hd["gu_weight_s_rel_t1"], hd["gu_weight_s_channel_t1"], gs1,
+                        use_triton=use_triton_now,
+                    )
+                    w_dn_rot = _unpack_dyn124_rotated(
+                        hd["dn_weight_tier_id"].index_select(0, act_t),
+                        hd["dn_weight_tier_slot"].index_select(0, act_t),
+                        hd["dn_weight_t4"], hd["dn_weight_s_rel_t4"], hd["dn_weight_s_channel_t4"], hd["dn_weight_codebook_t4"], gs4,
+                        hd["dn_weight_t2"], hd["dn_weight_s_rel_t2"], hd["dn_weight_s_channel_t2"], hd["dn_weight_codebook_qtip"], gs2,
+                        hd["dn_weight_t1"], hd["dn_weight_s_rel_t1"], hd["dn_weight_s_channel_t1"], gs1,
+                        use_triton=use_triton_now,
+                    )
+                    if use_triton_now and head_x_rot is not None:
+                        for s_off in range(0, n_tok, hot_limit):
+                            s_end = min(s_off + hot_limit, n_tok)
+                            if n_tok > hot_limit:
+                                s_counts, cur = [], 0
+                                for n in active_counts:
+                                    s_counts.append(max(0, min(cur + n, s_end) - max(cur, s_off)))
+                                    cur += n
+                            else:
+                                s_counts = active_counts
+                            tile_table, bm = _build_tile_table(s_counts, dev)
+                            rows_rot = head_x_rot.index_select(0, tokens[tok_cursor + s_off : tok_cursor + s_end]).contiguous()
+                            gu_out = _grouped_mm_triton(rows_rot, w_gu_rot, tile_table, bm)
+                            hidden = _swiglu7_fast(gu_out)
+                            hidden_rot = rotate_groups(hidden, dn_rot).contiguous()
+                            sub_out_all[tok_cursor + s_off : tok_cursor + s_end] = _grouped_mm_triton(hidden_rot, w_dn_rot, tile_table, bm)
+                            del rows_rot, gu_out, hidden, hidden_rot, tile_table
+                    else:
+                        sub_in = head_x.index_select(0, tokens[tok_cursor : tok_cursor + n_tok])
+                        c_pos = 0
+                        for ai, n in enumerate(active_counts):
+                            rr = rotate_groups(sub_in[c_pos : c_pos + n], gu_rot)
+                            hh = swiglu7(rr @ w_gu_rot[ai].t()).to(x.dtype)
+                            sub_out_all[tok_cursor + c_pos : tok_cursor + c_pos + n] = rotate_groups(hh, dn_rot) @ w_dn_rot[ai].t()
+                            c_pos += n
+                    del w_gu_rot, w_dn_rot, act_t
+                    tok_cursor += n_tok
+                out[:, h].index_add_(0, tokens, sub_out_all.float() * weights[:, None])
+                del sub_out_all, hd
+            return out.to(x.dtype)
+
+        moe._experts = _dyn_experts
+
+    def _run_moe_heads_batched_dyn124(
+        self,
+        layer_idx: int,
+        moe: torch.nn.Module,
+        gu_prefix: str,
+        dn_prefix: str,
+        gu_marker: dict,
+        dn_marker: dict,
+        clip_heads: list[Tensor],
+        clip_probs: list[Tensor],
+        clip_ids: list[Tensor],
+    ) -> None:
+        from inference.model.magi2 import swiglu7  # type: ignore
+
+        B = len(clip_heads)
+        dev = self.device
+        dtype = clip_heads[0].dtype
+        d = clip_heads[0].shape[-1]
+        E = moe.num_experts
+        lH = moe.local_heads
+        epb = self.experts_per_batch
+        n4, n2, n1 = int(gu_marker["n4"]), int(gu_marker["n2"]), int(gu_marker["n1"])
+        gs4, gs2, gs1 = int(gu_marker.get("group_size_t4", 16)), int(gu_marker.get("group_size_t2", 64)), int(gu_marker.get("group_size_t1", 64))
+        gu_rot = int(gu_marker.get("convrot_groupsize", 256))
+        dn_rot = int(dn_marker.get("convrot_groupsize", 256))
+        pack = self._get_dyn124_layer_source(layer_idx, gu_prefix, dn_prefix)
+        use_triton_now = self.fast_grouped_mm and _can_use_triton(dev) and dtype == torch.bfloat16
+        hot_limit = max(2048, self.token_chunk * 8)
+
+        for h in range(lH):
+            if moe.head_start + h >= moe.num_heads:
+                continue
+            if self.interrupt_cb is not None:
+                self.interrupt_cb()
+            hd = self._fetch_dyn124_head_gpu(pack, gu_prefix, dn_prefix, h, n4, n2, n1, E)
+            clip_routings = []
+            for b in range(B):
+                flat = clip_ids[b][h].to(dev).flatten()
+                order = torch.argsort(flat, stable=True)
+                counts = torch.bincount(flat, minlength=E).tolist()
+                toks = order // moe.top_k
+                wts = clip_probs[b][h].to(dev).flatten()[order]
+                clip_routings.append((toks, wts, counts))
+            head_outs = [torch.zeros(clip_heads[b].shape[1], d, dtype=torch.float32, device=dev) for b in range(B)]
+
+            for lo in range(0, E, epb):
+                hi = min(lo + epb, E)
+                union_active = [lo + i for i in range(hi - lo) if any(r[2][lo + i] > 0 for r in clip_routings)]
+                if not union_active:
+                    continue
+                act_t = torch.tensor(union_active, dtype=torch.long, device=dev)
+                w_gu_rot = _unpack_dyn124_rotated(
+                    hd["gu_weight_tier_id"].index_select(0, act_t),
+                    hd["gu_weight_tier_slot"].index_select(0, act_t),
+                    hd["gu_weight_t4"], hd["gu_weight_s_rel_t4"], hd["gu_weight_s_channel_t4"], hd["gu_weight_codebook_t4"], gs4,
+                    hd["gu_weight_t2"], hd["gu_weight_s_rel_t2"], hd["gu_weight_s_channel_t2"], hd["gu_weight_codebook_qtip"], gs2,
+                    hd["gu_weight_t1"], hd["gu_weight_s_rel_t1"], hd["gu_weight_s_channel_t1"], gs1,
+                    use_triton=use_triton_now,
+                )
+                w_dn_rot = _unpack_dyn124_rotated(
+                    hd["dn_weight_tier_id"].index_select(0, act_t),
+                    hd["dn_weight_tier_slot"].index_select(0, act_t),
+                    hd["dn_weight_t4"], hd["dn_weight_s_rel_t4"], hd["dn_weight_s_channel_t4"], hd["dn_weight_codebook_t4"], gs4,
+                    hd["dn_weight_t2"], hd["dn_weight_s_rel_t2"], hd["dn_weight_s_channel_t2"], hd["dn_weight_codebook_qtip"], gs2,
+                    hd["dn_weight_t1"], hd["dn_weight_s_rel_t1"], hd["dn_weight_s_channel_t1"], gs1,
+                    use_triton=use_triton_now,
+                )
+                upos = {e_id: p for p, e_id in enumerate(union_active)}
+                for b in range(B):
+                    toks, wts, counts = clip_routings[b]
+                    c_slice = counts[lo:hi]
+                    n_tok = sum(c_slice)
+                    if n_tok == 0:
+                        continue
+                    tok_start = sum(counts[:lo])
+                    hx = clip_heads[b][h].to(dev, non_blocking=True)
+                    active_rem = [(upos[lo + i], cnt) for i, cnt in enumerate(c_slice) if cnt > 0]
+                    sub_out = torch.empty(n_tok, d, dtype=dtype, device=dev)
+                    if use_triton_now:
+                        hx_rot = rotate_groups(hx, gu_rot).contiguous()
+                        for s_off in range(0, n_tok, hot_limit):
+                            s_end = min(s_off + hot_limit, n_tok)
+                            s_pairs, cur = [], 0
+                            for ep_i, cnt in active_rem:
+                                ov = max(0, min(cur + cnt, s_end) - max(cur, s_off))
+                                if ov > 0:
+                                    s_pairs.append((ep_i, ov))
+                                cur += cnt
+                            tile_table, bm = _build_tile_table_indexed(s_pairs, dev)
+                            rr = hx_rot.index_select(0, toks[tok_start + s_off : tok_start + s_end]).contiguous()
+                            hh = _swiglu7_fast(_grouped_mm_triton(rr, w_gu_rot, tile_table, bm))
+                            sub_out[s_off:s_end] = _grouped_mm_triton(rotate_groups(hh, dn_rot).contiguous(), w_dn_rot, tile_table, bm)
+                            del rr, hh, tile_table
+                        del hx_rot
+                    else:
+                        sub_in = hx.index_select(0, toks[tok_start : tok_start + n_tok])
+                        c_pos = 0
+                        for ep_i, cnt in active_rem:
+                            rr = rotate_groups(sub_in[c_pos : c_pos + cnt], gu_rot)
+                            hh = swiglu7(rr @ w_gu_rot[ep_i].t()).to(dtype)
+                            sub_out[c_pos : c_pos + cnt] = rotate_groups(hh, dn_rot) @ w_dn_rot[ep_i].t()
+                            c_pos += cnt
+                    head_outs[b].index_add_(0, toks[tok_start : tok_start + n_tok], sub_out.float() * wts[tok_start : tok_start + n_tok, None])
+                    del hx, sub_out
+                del w_gu_rot, w_dn_rot, act_t
+            for b in range(B):
+                clip_heads[b][h].copy_(head_outs[b].to(dtype))
+            del head_outs, hd
+
+    def _run_moe_heads_batched(
+        self,
+        layer_idx: int,
+        moe: torch.nn.Module,
+        markers: dict[str, dict],
+        clip_heads: list[Tensor],
+        clip_probs: list[Tensor],
+        clip_ids: list[Tensor],
+    ) -> None:
+        """Stream each MoE head ONCE from SSD/cache and apply to all B clips (in-place into contiguous ``[lH, S, d]`` ``clip_heads``)."""
+        import comfy_kitchen as ck
+        from inference.model.magi2 import swiglu7, swiglu7_pair  # type: ignore
+
+        B = len(clip_heads)
+        lH, S, d = clip_heads[0].shape
+        E = moe.num_experts
+        dtype = clip_heads[0].dtype
+        dev = self.device
+        active_heads = [h for h in range(lH) if moe.head_start + h < moe.num_heads]
+        if not active_heads:
+            for b in range(B):
+                clip_heads[b].zero_()
+            return
+
+        gu_prefix = f"block.layers.{layer_idx}.mlp.moe_mlp.W_gate_up"
+        dn_prefix = f"block.layers.{layer_idx}.mlp.moe_mlp.W_down"
+        gu_marker = markers[gu_prefix]
+        dn_marker = markers[dn_prefix]
+        gu_bits = self._BITS_BY_FORMAT[gu_marker["format"]]
+        dn_bits = self._BITS_BY_FORMAT[dn_marker["format"]]
+        gu_gs = int(gu_marker.get("group_size", 16))
+        dn_gs = int(dn_marker.get("group_size", 16))
+        gu_rot = int(gu_marker.get("convrot_groupsize", 256))
+        dn_rot = int(dn_marker.get("convrot_groupsize", 256))
+        is_prog = gu_marker.get("format") == "prog_w24_int8" and dn_marker.get("format") == "prog_w24_int8"
+        is_e8p = gu_marker.get("format") == "quip_e8p_2bit" and dn_marker.get("format") == "quip_e8p_2bit"
+        is_qtip = gu_marker.get("format") == "qtip_tcq_2bit" and dn_marker.get("format") == "qtip_tcq_2bit"
+        is_dyn124 = gu_marker.get("format") == "dyn_124_qtip" and dn_marker.get("format") == "dyn_124_qtip"
+        if is_dyn124:
+            self._run_moe_heads_batched_dyn124(
+                layer_idx, moe, gu_prefix, dn_prefix, gu_marker, dn_marker, clip_heads, clip_probs, clip_ids
+            )
+            return
+        pack, gu_cb, dn_cb = self._get_layer_moe_source(layer_idx, gu_prefix, dn_prefix)
+        gu_cb16 = (
+            pack["gu_cb16"] if (is_prog and pack is not None and "gu_cb16" in pack and pack["gu_cb16"] is not None)
+            else (self.reader.read_tensor(f"{gu_prefix}.weight_codebook", self.device).float() if is_prog else None)
+        )
+        dn_cb16 = (
+            pack["dn_cb16"] if (is_prog and pack is not None and "dn_cb16" in pack and pack["dn_cb16"] is not None)
+            else (self.reader.read_tensor(f"{dn_prefix}.weight_codebook", self.device).float() if is_prog else None)
+        )
+        f_dim = moe.d_expert
+        copy_stream = self._copy_stream
+        io_pool = self._io_pool
+        epb = self.experts_per_batch
+        use_cuda_w4a8 = dev.type == "cuda"
+        use_4bit_cuda = use_cuda_w4a8 and (
+            (gu_bits == 4 and dn_bits == 4)
+            or (gu_marker.get("format") == "quip_e8p_2bit" and dn_marker.get("format") == "quip_e8p_2bit")
+            or is_qtip
+        )
+        want_triton = self.fast_grouped_mm and use_4bit_cuda and gu_cb is not None and dn_cb is not None and _can_use_triton(dev)
+        use_triton_now = want_triton and _can_use_triton(dev) and dtype == torch.bfloat16
+        is_vram_pack = pack is not None and pack["gu_q"].is_cuda
+
+        tasks: list[tuple[int, int, int]] = []
+        for h in active_heads:
+            base = h * E
+            if is_vram_pack:
+                for lo in range(0, E, epb):
+                    tasks.append((h, base + lo, base + min(lo + epb, E)))
+            else:
+                tasks.append((h, base, base + E))
+
+        def _fetch_task_cpu(t_idx: int, slot: int) -> dict[str, Tensor]:
+            self._wait_slot(slot)
+            _, e0, e1 = tasks[t_idx]
+            return self._load_moe_batch_cpu(gu_prefix, dn_prefix, pack, e0, e1, slot)
+
+        pending_fut = None
+        cur_gpu = None
+        if is_vram_pack:
+            self._prefetch_next_non_moe(layer_idx + 1)
+        elif io_pool is not None:
+            if (
+                self._next_head0_fut is not None
+                and self._next_head0_idx == layer_idx
+                and self._next_head0_range == (tasks[0][1], tasks[0][2])
+                and pack is None
+            ):
+                b0 = self._next_head0_fut.result()
+                self._next_head0_fut = None
+                self._next_head0_idx = None
+                self._next_head0_range = None
+                cur_gpu = self._to_gpu_async(b0, slot=2)
+            else:
+                if self._next_head0_fut is not None:
+                    try:
+                        self._next_head0_fut.result()
+                    except Exception:
+                        pass
+                    self._next_head0_fut = None
+                    self._next_head0_idx = None
+                    self._next_head0_range = None
+                cur_gpu = self._to_gpu_async(_fetch_task_cpu(0, 0), slot=0)
+            if len(tasks) > 1:
+                pending_fut = io_pool.submit(_fetch_task_cpu, 1, 1)
+            else:
+                self._prefetch_next_non_moe(layer_idx + 1)
+                self._prefetch_next_head0(layer_idx + 1, E)
+        else:
+            cur_gpu = self._to_gpu_async(_fetch_task_cpu(0, 0), slot=0)
+
+        hot_limit = max(2048, self.token_chunk * 8)
+        # Keep per-head float32 accumulator on CPU only when VRAM-pack splits a head across multiple tasks
+        head_accums: dict[int, list[Tensor]] = {}
+
+        for t_idx, (h, e0, e1) in enumerate(tasks):
+            if self.interrupt_cb is not None:
+                self.interrupt_cb()
+            local_e0 = e0 - h * E
+            local_e1 = e1 - h * E
+
+            if is_vram_pack:
+                gu_q, gu_sr, gu_sc = pack["gu_q"][e0:e1], pack["gu_sr"][e0:e1], pack["gu_sc"][e0:e1]
+                dn_q, dn_sr, dn_sc = pack["dn_q"][e0:e1], pack["dn_sr"][e0:e1], pack["dn_sc"][e0:e1]
+                gu_sgn = pack["gu_sgn"][e0:e1] if pack.get("gu_sgn") is not None else None
+                dn_sgn = pack["dn_sgn"][e0:e1] if pack.get("dn_sgn") is not None else None
+            else:
+                if copy_stream is not None:
+                    torch.cuda.current_stream(dev).wait_stream(copy_stream)
+                gu_q, gu_sr, gu_sc, dn_q, dn_sr, dn_sc, gu_sgn, dn_sgn = cur_gpu
+                if t_idx + 1 < len(tasks):
+                    next_slot = (t_idx + 1) % 2
+                    if pending_fut is not None:
+                        next_cpu = pending_fut.result()
+                        cur_gpu = self._to_gpu_async(next_cpu, slot=next_slot)
+                        if t_idx + 2 < len(tasks):
+                            pending_fut = io_pool.submit(_fetch_task_cpu, t_idx + 2, t_idx % 2)
+                        else:
+                            pending_fut = None
+                            self._prefetch_next_non_moe(layer_idx + 1)
+                    else:
+                        cur_gpu = self._to_gpu_async(_fetch_task_cpu(t_idx + 1, 0), slot=0)
+                else:
+                    cur_gpu = None
+                    self._prefetch_next_non_moe(layer_idx + 1)
+                    if pack is None:
+                        self._prefetch_next_head0(layer_idx + 1, E)
+
+            is_full_head = (local_e0 == 0 and local_e1 == E)
+            if not is_full_head and h not in head_accums:
+                head_accums[h] = [torch.zeros(clip_heads[b].shape[1], d, dtype=torch.float32, device="cpu") for b in range(B)]
+
+            # Prepare per-clip routing metadata for this (head, expert range)
+            clip_routings: list[tuple[Tensor, Tensor, list[int], int] | None] = []
+            for b in range(B):
+                flat = clip_ids[b][h].to(dev).flatten()
+                order = torch.argsort(flat, stable=True)
+                counts_all = torch.bincount(flat, minlength=E).tolist()
+                sub_counts = counts_all[local_e0:local_e1]
+                sub_n = sum(sub_counts)
+                if sub_n == 0:
+                    clip_routings.append(None)
+                    continue
+                tok_off = sum(counts_all[:local_e0])
+                sub_toks = (order // moe.top_k)[tok_off : tok_off + sub_n]
+                sub_wts = clip_probs[b][h].to(dev).flatten()[order][tok_off : tok_off + sub_n]
+                clip_routings.append((sub_toks, sub_wts, sub_counts, sub_n))
+
+            head_outs_gpu = [torch.zeros(clip_heads[b].shape[1], d, dtype=torch.float32, device=dev) for b in range(B)] if is_full_head else None
+            # Process expert chunks (`epb` experts): unpack ONCE on GPU, then run all B clips!
+            n_exp = local_e1 - local_e0
+            for lo in range(0, n_exp, epb):
+                hi = min(lo + epb, n_exp)
+                # Union of experts active in ANY clip for this chunk
+                union_active = [idx for idx in range(hi - lo) if any(r is not None and r[2][lo + idx] > 0 for r in clip_routings)]
+                if not union_active:
+                    continue
+
+                if use_triton_now:
+                    try:
+                        if len(union_active) == (hi - lo):
+                            gq, gsr, gsc = gu_q[lo:hi], gu_sr[lo:hi], gu_sc[lo:hi]
+                            dq, dsr, dsc = dn_q[lo:hi], dn_sr[lo:hi], dn_sc[lo:hi]
+                            gsn = gu_sgn[lo:hi] if gu_sgn is not None else None
+                            dsn = dn_sgn[lo:hi] if dn_sgn is not None else None
+                            act_rel = None
+                        else:
+                            idx_t = torch.tensor([lo + a for a in union_active], dtype=torch.long, device=dev)
+                            gq, gsr, gsc = gu_q.index_select(0, idx_t), gu_sr.index_select(0, idx_t), gu_sc.index_select(0, idx_t)
+                            dq, dsr, dsc = dn_q.index_select(0, idx_t), dn_sr.index_select(0, idx_t), dn_sc.index_select(0, idx_t)
+                            gsn = gu_sgn.index_select(0, idx_t) if gu_sgn is not None else None
+                            dsn = dn_sgn.index_select(0, idx_t) if dn_sgn is not None else None
+                            act_rel = union_active
+
+                        # Unpack ONCE and reuse across all B clips!
+                        w_gu_rot = self._unpack_moe_slice(gq, gsr, gsc, gu_cb, gu_gs, is_prog, gu_prefix, e0 + lo, e0 + hi, act_rel, gu_cb16, sgn=gsn, is_qtip=is_qtip)
+                        w_dn_rot = self._unpack_moe_slice(dq, dsr, dsc, dn_cb, dn_gs, is_prog, dn_prefix, e0 + lo, e0 + hi, act_rel, dn_cb16, sgn=dsn, is_qtip=is_qtip)
+                        union_pos = {a: p for p, a in enumerate(union_active)}
+
+                        for b in range(B):
+                            rt = clip_routings[b]
+                            if rt is None:
+                                continue
+                            sub_toks, sub_wts, sub_counts, _ = rt
+                            c_slice = sub_counts[lo:hi]
+                            n_tok = sum(c_slice)
+                            if n_tok == 0:
+                                continue
+                            tok_start = sum(sub_counts[:lo])
+                            head_x_b = clip_heads[b][h].to(dev, non_blocking=True)
+                            head_x_rot = rotate_groups(head_x_b, gu_rot).contiguous()
+                            del head_x_b
+
+                            # Build remapped counts matching union-packed expert slice
+                            active_remapped: list[tuple[int, int]] = [(union_pos[idx], cnt) for idx, cnt in enumerate(c_slice) if cnt > 0]
+                            sub_out = torch.empty(n_tok, d, dtype=dtype, device=dev)
+                            for s_off in range(0, n_tok, hot_limit):
+                                s_end = min(s_off + hot_limit, n_tok)
+                                tiles_spec: list[tuple[int, int, int]] = []
+                                bm = 32 if (s_end - s_off) <= max(1, len(active_remapped)) * 32 else 64
+                                cursor = 0
+                                out_off = 0
+                                for exp_p, cnt in active_remapped:
+                                    take = max(0, min(cursor + cnt, s_end) - max(cursor, s_off))
+                                    if take > 0:
+                                        end_o = out_off + take
+                                        for st in range(out_off, end_o, bm):
+                                            tiles_spec.append((st, end_o, exp_p))
+                                        out_off = end_o
+                                    cursor += cnt
+                                tile_table = torch.tensor(tiles_spec, dtype=torch.int32, device="cpu", pin_memory=dev.type == "cuda").to(dev, non_blocking=True)
+                                rows_rot = head_x_rot.index_select(0, sub_toks[tok_start + s_off : tok_start + s_end]).contiguous()
+                                gu_out = _grouped_mm_triton(rows_rot, w_gu_rot, tile_table, bm)
+                                del rows_rot
+                                hidden = _swiglu7_fast(gu_out)
+                                del gu_out
+                                hidden_rot = rotate_groups(hidden, dn_rot).contiguous()
+                                del hidden
+                                sub_out[s_off:s_end] = _grouped_mm_triton(hidden_rot, w_dn_rot, tile_table, bm)
+                                del hidden_rot, tile_table
+
+                            del head_x_rot
+                            if is_full_head:
+                                head_outs_gpu[b].index_add_(0, sub_toks[tok_start : tok_start + n_tok], sub_out.float() * sub_wts[tok_start : tok_start + n_tok, None])
+                            else:
+                                acc_gpu = head_accums[h][b].to(dev)
+                                acc_gpu.index_add_(0, sub_toks[tok_start : tok_start + n_tok], sub_out.float() * sub_wts[tok_start : tok_start + n_tok, None])
+                                head_accums[h][b] = acc_gpu.cpu()
+                                del acc_gpu
+                            del sub_out
+                        del w_gu_rot, w_dn_rot
+                        continue
+                    except torch.cuda.OutOfMemoryError:
+                        raise
+                    except Exception as exc:
+                        _TRITON_FAILED_DEVICES.add(str(dev))
+                        use_triton_now = False
+                        if not self._triton_warned:
+                            self._triton_warned = True
+                            print(f"[MAGI2-W4A8] Triton batched MoE failed ({exc}); falling back to ck/eager.", flush=True)
+
+                # Non-Triton fallback (QTIP PyTorch, ck CUDA, or eager dequant)
+                use_ck_w4 = use_4bit_cuda and not is_qtip and not is_e8p
+                if is_qtip:
+                    w_gu = _decode_qtip_pytorch(gu_q[lo:hi], gu_sr[lo:hi], gu_sc[lo:hi], gu_cb, group_size=gu_gs).to(dtype)
+                    w_dn = _decode_qtip_pytorch(dn_q[lo:hi], dn_sr[lo:hi], dn_sc[lo:hi], dn_cb, group_size=dn_gs).to(dtype)
+                elif not use_ck_w4:
+                    w_gu = dequant_w4a8(gu_q[lo:hi], gu_sr[lo:hi], gu_sc[lo:hi], gu_cb, group_size=gu_gs, convrot_groupsize=gu_rot, bits=gu_bits, out_dtype=dtype)
+                    w_dn = dequant_w4a8(dn_q[lo:hi], dn_sr[lo:hi], dn_sc[lo:hi], dn_cb, group_size=dn_gs, convrot_groupsize=dn_rot, bits=dn_bits, out_dtype=dtype)
+                for b in range(B):
+                    rt = clip_routings[b]
+                    if rt is None:
+                        continue
+                    sub_toks, sub_wts, sub_counts, _ = rt
+                    c_slice = sub_counts[lo:hi]
+                    n_tok = sum(c_slice)
+                    if n_tok == 0:
+                        continue
+                    tok_start = sum(sub_counts[:lo])
+                    head_x_b = clip_heads[b][h].to(dev, non_blocking=True)
+                    sub_in = head_x_b.index_select(0, sub_toks[tok_start : tok_start + n_tok])
+                    sub_out = torch.empty_like(sub_in)
+                    cur_o = 0
+                    for e, n in enumerate(c_slice):
+                        if n:
+                            rows = sub_in[cur_o : cur_o + n]
+                            if is_qtip:
+                                rows_rot = rotate_groups(rows, gu_rot)
+                                hidden = swiglu7(rows_rot @ w_gu[e].t()).to(dtype)
+                                hidden_rot = rotate_groups(hidden, dn_rot)
+                                sub_out[cur_o : cur_o + n] = hidden_rot @ w_dn[e].t()
+                            elif use_ck_w4:
+                                gu_out = ck.w4a8_int8_linear(rows, gu_q[lo + e], gu_sr[lo + e], gu_sc[lo + e], codebook=gu_cb, group_size=gu_gs, convrot_groupsize=gu_rot, out_dtype=dtype)
+                                hidden = swiglu7(gu_out).to(dtype)
+                                sub_out[cur_o : cur_o + n] = ck.w4a8_int8_linear(hidden, dn_q[lo + e], dn_sr[lo + e], dn_sc[lo + e], codebook=dn_cb, group_size=dn_gs, convrot_groupsize=dn_rot, out_dtype=dtype)
+                            else:
+                                hidden = swiglu7_pair(rows @ w_gu[e, :f_dim].t(), rows @ w_gu[e, f_dim:].t()).to(dtype)
+                                sub_out[cur_o : cur_o + n] = hidden @ w_dn[e].t()
+                            cur_o += n
+                    if is_full_head:
+                        head_outs_gpu[b].index_add_(0, sub_toks[tok_start : tok_start + n_tok], sub_out.float() * sub_wts[tok_start : tok_start + n_tok, None])
+                    else:
+                        acc_gpu = head_accums[h][b].to(dev)
+                        acc_gpu.index_add_(0, sub_toks[tok_start : tok_start + n_tok], sub_out.float() * sub_wts[tok_start : tok_start + n_tok, None])
+                        head_accums[h][b] = acc_gpu.cpu()
+                        del acc_gpu
+                    del head_x_b, sub_in, sub_out
+                if not use_ck_w4:
+                    del w_gu, w_dn
+
+            if is_full_head and head_outs_gpu is not None:
+                for b in range(B):
+                    clip_heads[b][h].copy_(head_outs_gpu[b].to(dtype), non_blocking=True)
+                if dev.type == "cuda":
+                    torch.cuda.current_stream(dev).synchronize()
+                del head_outs_gpu
+            elif local_e1 == E and h in head_accums:
+                acc_list = head_accums.pop(h)
+                for b in range(B):
+                    clip_heads[b][h].copy_(acc_list[b].to(dtype))
+                del acc_list
+
+    def _maybe_skip_moe_batch(self, hiddens_cpu: list[Tensor], ctxs: list | None = None) -> list[Tensor] | None:
+        if self.cache_mode not in _CACHE_PRESETS or self._moe_first is None or self._moe_last is None:
+            return None
+        warmup, tail, max_consec, thr_default = _CACHE_PRESETS[self.cache_mode]
+        thr = thr_default if self.cache_threshold_override is None else float(self.cache_threshold_override)
+        step = self._step_idx
+        if not (
+            step >= warmup
+            and step < (self.total_steps - tail)
+            and self._consec_skips < max_consec
+            and self._batch_prev_h2_cpu is not None
+            and self._batch_prev_r_cpu is not None
+            and len(self._batch_prev_h2_cpu) == len(hiddens_cpu)
+        ):
+            return None
+        pairs = [
+            self._modality_rel_l1(h, ph, ctxs[b] if ctxs is not None and b < len(ctxs) else None)
+            for b, (h, ph) in enumerate(zip(hiddens_cpu, self._batch_prev_h2_cpu))
+        ]
+        max_v = max(p[0] for p in pairs)
+        max_a = max(p[1] for p in pairs)
+        a_thr = thr * 1.15
+        if max_v > thr or max_a > a_thr:
+            return None
+        self._drain_prefetches()
+        self._consec_skips += 1
+        self._total_skips += 1
+        print(
+            f"[MAGI2-W4A8]   Step {step + 1:02d}/{self.total_steps:02d}: Batch First-Block Cache HIT "
+            f"(max_v={max_v:.4f} <= {thr:.3f}, max_a={max_a:.4f} <= {a_thr:.3f}, "
+            f"skip {self._moe_first}..{self._moe_last} for {len(hiddens_cpu)} clips, skips={self._total_skips})",
+            flush=True,
+        )
+        out: list[Tensor] = []
+        for b, h in enumerate(hiddens_cpu):
+            r_pred = self._batch_prev_r_cpu[b].float()
+            if self.cache_alpha != 0.0 and self._batch_prev2_r_cpu is not None:
+                r_pred = r_pred + self.cache_alpha * (r_pred - self._batch_prev2_r_cpu[b].float())
+            out.append((h.float() + r_pred).to(h.dtype))
+        return out
+
+    @torch.inference_mode()
+    def run_batched_step(self, hiddens_cpu: list[Tensor], rope, ctx) -> list[Tensor]:
+        """Run all B clips (shared or per-clip variable-length rope/ctx) loading each layer/head ONCE per step (~0 extra VRAM)."""
+        B = len(hiddens_cpu)
+        ropes = rope if isinstance(rope, list) else [rope] * B
+        ctxs = ctx if isinstance(ctx, list) else [ctx] * B
+        total_layers = len(self.model.block.layers)
+        cache_on = self.cache_mode in _CACHE_PRESETS and self._moe_first is not None and self._moe_last is not None
+        dev = self.device
+        if not self._first_step_done:
+            self._first_step_t0 = time.time()
+
+        cur_h2_batch: list[Tensor] | None = None
+        skip_moe = False
+        reuse_batch = (
+            self._expert_reuse_mode
+            and self._step_idx in self._reuse_steps
+            and len(self._moe_out_cache_batch) == len(self._moe_indices)
+        )
+        capture_batch = self._expert_reuse_mode and ((self._step_idx + 1) in self._reuse_steps)
+        if reuse_batch:
+            self._drain_prefetches()
+            self._total_skips += 1
+            print(
+                f"[MAGI2-W4A8]   Step {self._step_idx + 1:02d}/{self.total_steps:02d}: "
+                f"Batch Expert Reuse HIT (live Attention + Shared/Modality MLP + Audio, 0 MoE SSD reads for {B} clips, skips={self._total_skips})",
+                flush=True,
+            )
+        pin_ok = dev.type == "cuda"
+        # Reuse pre-allocated pinned CPU head buffers across all 36 MoE layers (eliminates 30x unpinned D2H stall!)
+        if not hasattr(self, "_batch_head_bufs"):
+            self._batch_head_bufs: list[Tensor] = []
+        idx = 0
+        while idx < total_layers:
+            if self.interrupt_cb is not None:
+                self.interrupt_cb()
+            if cache_on and idx == self._moe_first:
+                skipped = self._maybe_skip_moe_batch(hiddens_cpu, ctxs=ctxs)
+                if skipped is not None:
+                    for b in range(B):
+                        hiddens_cpu[b].copy_(skipped[b])
+                    skip_moe = True
+                    for s_i in range(self._moe_first, self._moe_last + 1):
+                        if self.layer_progress_cb is not None:
+                            self.layer_progress_cb(s_i + 1, total_layers)
+                    idx = self._moe_last + 1
+                    continue
+                cur_h2_batch = [h.to(dtype=torch.bfloat16).clone() for h in hiddens_cpu]
+                self._consec_skips = 0
+
+            layer = self.model.block.layers[idx]
+            orig_fwd = layer.__dict__.get("_magi2_orig_fwd")
+            if orig_fwd is None:
+                orig_fwd = layer.forward.__closure__[0].cell_contents if layer.forward.__closure__ else layer.forward
+            self._reuse_moe_this_step = reuse_batch
+            self._load_layer(idx)
+            try:
+                if hasattr(layer.mlp, "moe_mlp") and reuse_batch and idx in self._moe_out_cache_batch:
+                    # Live Attention + cached MoE routed output + live Shared/Modality MLP (0 MoE SSD reads!)
+                    cached_list = self._moe_out_cache_batch[idx]
+                    for b in range(B):
+                        ctx_b = ctxs[b]
+                        rope_b = ropes[b]
+                        sizes_b = list(ctx_b.sizes)
+                        self._cur_v_len = int(sizes_b[0]) if sizes_b else None
+                        h_gpu = hiddens_cpu[b].to(dev, non_blocking=pin_ok)
+                        S = h_gpu.shape[0]
+                        self._cur_total_s = S
+                        s = h_gpu.view(S, layer.n, -1)
+                        h_post_a, h_res_a, inp_a = layer.mhc_attn.pre(s, ctx_b)
+                        s = chunked_hyper_post(s, layer.attention(inp_a, rope_b, ctx_b), h_post_a, h_res_a)
+                        h_post_m, h_res_m, inp_m = layer.mhc_mlp.pre(s, ctx_b)
+                        x_norm = layer.mlp.pre_norm(inp_m, sizes_b)
+                        routed = cached_list[b].to(dev, dtype=x_norm.dtype, non_blocking=pin_ok).clone()
+                        routed = self._add_shared_and_modality_ffn(layer.mlp, x_norm, routed, sizes_b)
+                        s = chunked_hyper_post(s, routed, h_post_m, h_res_m)
+                        hiddens_cpu[b].copy_(s.reshape(S, -1), non_blocking=pin_ok)
+                        del h_gpu, s, h_post_a, h_res_a, inp_a, h_post_m, h_res_m, inp_m, x_norm, routed
+                    if pin_ok:
+                        torch.cuda.current_stream(dev).synchronize()
+                elif hasattr(layer.mlp, "moe_mlp"):
+                    moe = layer.mlp.moe_mlp
+                    markers = self._layer_markers.get(idx, {})
+                    clip_heads: list[Tensor] = []
+                    clip_probs: list[Tensor] = []
+                    clip_ids: list[Tensor] = []
+                    # Pass 1: attention + pre-MLP + router (1 clip on GPU at a time, pinned async D2H/H2D -> 30x faster!)
+                    for b in range(B):
+                        ctx_b = ctxs[b]
+                        rope_b = ropes[b]
+                        sizes_b = list(ctx_b.sizes)
+                        self._cur_v_len = int(sizes_b[0]) if sizes_b else None
+                        h_gpu = hiddens_cpu[b].to(dev, non_blocking=pin_ok)
+                        S = h_gpu.shape[0]
+                        self._cur_total_s = S
+                        s = h_gpu.view(S, layer.n, -1)
+                        h_post_a, h_res_a, inp_a = layer.mhc_attn.pre(s, ctx_b)
+                        s = chunked_hyper_post(s, layer.attention(inp_a, rope_b, ctx_b), h_post_a, h_res_a)
+                        hiddens_cpu[b].copy_(s.reshape(S, -1), non_blocking=pin_ok)
+                        _, _, inp_m = layer.mhc_mlp.pre(s, ctx_b)
+                        x_norm = layer.mlp.pre_norm(inp_m, sizes_b)
+                        heads = layer.mlp.split_linear(x_norm).view(S, moe.num_heads, moe.d_head)
+                        probs, ids = moe._route(heads)
+                        # Store contiguous head-major [H, S, d] in reusable pinned CPU buffer
+                        want_shape = (moe.num_heads, S, moe.d_head)
+                        if len(self._batch_head_bufs) <= b or self._batch_head_bufs[b].shape != want_shape or self._batch_head_bufs[b].dtype != heads.dtype:
+                            buf_b = alloc_exact_pinned(want_shape, heads.dtype, pin_memory=pin_ok)
+                            if len(self._batch_head_bufs) <= b:
+                                self._batch_head_bufs.append(buf_b)
+                            else:
+                                self._batch_head_bufs[b] = buf_b
+                        self._batch_head_bufs[b].copy_(heads.permute(1, 0, 2).contiguous(), non_blocking=pin_ok)
+                        clip_heads.append(self._batch_head_bufs[b])
+                        clip_probs.append(probs.detach().cpu())
+                        clip_ids.append(ids.detach().cpu())
+                        del h_gpu, s, h_post_a, h_res_a, inp_a, inp_m, x_norm, heads, probs, ids
+                    if pin_ok:
+                        torch.cuda.current_stream(dev).synchronize()
+
+                    # Pass 2: shared MoE head streaming (1 SSD read + 1 Triton unpack for ALL B clips!)
+                    self._run_moe_heads_batched(idx, moe, markers, clip_heads, clip_probs, clip_ids)
+                    del clip_probs, clip_ids
+
+                    # Pass 3: merge + shared/modality FFN + mhc_mlp.post (1 clip on GPU at a time, pinned async!)
+                    cap_list: list[Tensor] = [] if capture_batch else []
+                    cap_ok = capture_batch
+                    for b in range(B):
+                        ctx_b = ctxs[b]
+                        sizes_b = list(ctx_b.sizes)
+                        self._cur_v_len = int(sizes_b[0]) if sizes_b else None
+                        h_gpu = hiddens_cpu[b].to(dev, non_blocking=pin_ok)
+                        S = h_gpu.shape[0]
+                        self._cur_total_s = S
+                        s = h_gpu.view(S, layer.n, -1)
+                        h_post_m, h_res_m, inp_m = layer.mhc_mlp.pre(s, ctx_b)
+                        x_norm = layer.mlp.pre_norm(inp_m, sizes_b)
+                        moe_hsd = clip_heads[b].to(dev, non_blocking=pin_ok)
+                        moe_flat = moe_hsd.permute(1, 0, 2).contiguous().reshape(S, -1)
+                        del moe_hsd
+                        routed = layer.mlp.merge_linear(moe_flat)
+                        if cap_ok:
+                            need_b = routed.numel() * 2
+                            avail = _mem_available_bytes()
+                            if avail is None or avail - need_b >= 4 * (1024**3):
+                                cap_list.append(routed.detach().to(device="cpu", dtype=torch.bfloat16))
+                            else:
+                                cap_ok = False
+                        routed = self._add_shared_and_modality_ffn(layer.mlp, x_norm, routed, sizes_b)
+                        s = chunked_hyper_post(s, routed, h_post_m, h_res_m)
+                        hiddens_cpu[b].copy_(s.reshape(S, -1), non_blocking=pin_ok)
+                        del h_gpu, s, h_post_m, h_res_m, inp_m, x_norm, moe_flat, routed
+                    if capture_batch and cap_ok and len(cap_list) == B:
+                        self._moe_out_cache_batch[idx] = cap_list
+                    if pin_ok:
+                        torch.cuda.current_stream(dev).synchronize()
+                    del clip_heads
+                else:
+                    # Dense layer (0, 1, 38, 39): run all B clips while weights are loaded!
+                    for b in range(B):
+                        sizes_b = list(ctxs[b].sizes) if getattr(ctxs[b], "sizes", None) else []
+                        self._cur_v_len = int(sizes_b[0]) if sizes_b else None
+                        h_gpu = hiddens_cpu[b].to(dev, non_blocking=pin_ok)
+                        self._cur_total_s = h_gpu.shape[0]
+                        out_gpu = orig_fwd(h_gpu, ropes[b], ctxs[b])
+                        hiddens_cpu[b].copy_(out_gpu, non_blocking=pin_ok)
+                        del h_gpu, out_gpu
+                    if pin_ok:
+                        torch.cuda.current_stream(dev).synchronize()
+            finally:
+                self._reuse_moe_this_step = False
+                self._cur_v_len = None
+                self._cur_total_s = None
+                self._unload_layer(idx)
+
+            if cache_on and idx == self._moe_last and not skip_moe and cur_h2_batch is not None:
+                r_batch = [(hiddens_cpu[b].float() - cur_h2_batch[b].float()).to(torch.bfloat16) for b in range(B)]
+                self._batch_prev_h2_cpu = cur_h2_batch
+                cur_h2_batch = None
+                self._batch_prev2_r_cpu = self._batch_prev_r_cpu if self.cache_alpha != 0.0 else None
+                self._batch_prev_r_cpu = r_batch
+
+            if self.layer_progress_cb is not None:
+                self.layer_progress_cb(idx + 1, total_layers)
+            if not self._first_step_done and ((idx + 1) % 10 == 0 or idx + 1 == total_layers):
+                elapsed = time.time() - (self._first_step_t0 or time.time())
+                vram_cur = torch.cuda.memory_allocated(dev) / (1024**3) if dev.type == "cuda" else 0.0
+                vram_pk = torch.cuda.max_memory_allocated(dev) / (1024**3) if dev.type == "cuda" else 0.0
+                print(
+                    f"[MAGI2-W4A8]   Step 1 layer {idx + 1:02d}/{total_layers:02d} ({elapsed:.1f}s elapsed, batch={B}) | "
+                    f"VRAM={vram_cur:.2f}/{vram_pk:.2f} GiB | cached={len(self._layer_moe_vram)} VRAM / {len(self._layer_moe_ram)} RAM",
+                    flush=True,
+                )
+                if idx + 1 == total_layers:
+                    self._first_step_done = True
+            idx += 1
+
+        self._step_idx += 1
+        return hiddens_cpu
