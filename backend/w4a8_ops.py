@@ -380,6 +380,35 @@ if triton is not None:
             tl.store(out_base + lane, val.to(tl.bfloat16), mask=mask)
 
     @triton.jit
+    def _unpack_quip_e8p_rotated_kernel(
+        Idx_ptr, Sign_ptr, SR_ptr, SC_ptr, CB_ptr, Out_ptr,
+        N: tl.constexpr, K_OCT: tl.constexpr, N_GROUPS: tl.constexpr,
+        GROUP_OCT: tl.constexpr, BLOCK_O: tl.constexpr,
+    ):
+        """Unpack QuIP# E8P 8D lattice 2-bit codes (2 bytes / 8 weights = 2.00 bpw) directly to BF16 rotated."""
+        pid_e = tl.program_id(0)
+        pid_row = tl.program_id(1)
+        pid_blk = tl.program_id(2)
+
+        row_idx = (pid_e.to(tl.int64) * N) + pid_row
+        sc = tl.load(SC_ptr + row_idx).to(tl.float32)
+
+        oct_idx = pid_blk * BLOCK_O + tl.arange(0, BLOCK_O)
+        mask = oct_idx < K_OCT
+        idx = tl.load(Idx_ptr + row_idx * K_OCT + oct_idx, mask=mask, other=0).to(tl.int32)
+        sgn = tl.load(Sign_ptr + row_idx * K_OCT + oct_idx, mask=mask, other=0).to(tl.int32)
+
+        g_idx = oct_idx // GROUP_OCT
+        scale = tl.load(SR_ptr + row_idx * N_GROUPS + g_idx, mask=mask, other=0.0).to(tl.float32) * sc
+
+        out_base = Out_ptr + row_idx * (K_OCT * 8)
+        for lane in tl.static_range(8):
+            cv = tl.load(CB_ptr + idx * 8 + lane, mask=mask, other=0.0).to(tl.float32)
+            neg = ((sgn >> lane) & 1) != 0
+            val = tl.where(neg, -cv, cv) * scale
+            tl.store(out_base + oct_idx * 8 + lane, val.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
     def _grouped_gemm_kernel(
         X, W, Y, Tiles,
         N: tl.constexpr, K: tl.constexpr,
@@ -726,11 +755,16 @@ def _grouped_mm_triton(x: Tensor, w: Tensor, tile_table: Tensor, bm: int) -> Ten
 
 
 def _build_tile_table(counts: list[int], device: torch.device) -> tuple[Tensor, int]:
-    total_rows = sum(counts)
-    bm = 32 if total_rows <= max(1, len(counts)) * 32 else 64
+    return _build_tile_table_indexed(list(enumerate(counts)), device)
+
+
+def _build_tile_table_indexed(pairs: list[tuple[int, int]], device: torch.device) -> tuple[Tensor, int]:
+    """Tile table for consecutive row runs given as ``(expert_index, row_count)`` pairs."""
+    total_rows = sum(n for _, n in pairs)
+    bm = 32 if total_rows <= max(1, len(pairs)) * 32 else 64
     tiles: list[tuple[int, int, int]] = []
     offset = 0
-    for idx, n in enumerate(counts):
+    for idx, n in pairs:
         if n > 0:
             end = offset + n
             for start in range(offset, end, bm):
